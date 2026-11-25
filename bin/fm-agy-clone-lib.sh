@@ -194,13 +194,13 @@ const fs = require("node:fs");
 const [file, home, ...allow] = process.argv.slice(1);
 const settings = {
   permissions: {
-    allow: [...new Set(allow)].map((p) => `write_file(${p})`),
+    allow: [...new Set(allow)].map((p) => "write_file(" + p + ")"),
     ask: [],
-    deny: [".gemini", ".config/antigravity", ".cache/antigravity"].map((p) => `write_file(${home}/${p})`),
+    deny: [".gemini", ".config/antigravity", ".cache/antigravity"].map((p) => "write_file(" + home + "/" + p + ")"),
   },
   allowNonWorkspaceAccess: true,
 };
-fs.writeFileSync(file, `${JSON.stringify(settings, null, 2)}\n`);
+fs.writeFileSync(file, JSON.stringify(settings, null, 2) + "\n");
 ' "$tmp" "$home" "$@"; then
     rm -f "$tmp"
     echo "error: could not write agy's sandbox settings to $file" >&2
