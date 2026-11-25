@@ -74,6 +74,15 @@ META="$STATE/$ID.meta"
 WT=$(grep '^worktree=' "$META" | cut -d= -f2-)
 PROJ=$(grep '^project=' "$META" | cut -d= -f2-)
 [ -n "$WT" ] || { echo "error: meta for task $ID is missing worktree=" >&2; exit 1; }
+# An agy worker's private clone is never inspected with Git: the worker could
+# write its config (bin/fm-agy-clone-lib.sh). Its commits are reviewable only
+# after bin/fm-agy-clone.sh collect copies them into the project.
+# shellcheck source=bin/fm-agy-clone-lib.sh
+. "$SCRIPT_DIR/fm-agy-clone-lib.sh"
+if fm_agy_clone_meta_is "$META"; then
+  echo "error: task $ID's work is in a private agy clone, which is never inspected with Git; collect it with bin/fm-agy-clone.sh collect $ID and review branch $(grep '^branch=' "$META" | tail -1 | cut -d= -f2-) in the project instead" >&2
+  exit 1
+fi
 [ -n "$PROJ" ] || { echo "error: meta for task $ID is missing project=" >&2; exit 1; }
 [ -d "$WT" ] || { echo "error: worktree for task $ID is missing: $WT" >&2; exit 1; }
 [ -d "$PROJ" ] || { echo "error: project for task $ID is missing: $PROJ" >&2; exit 1; }

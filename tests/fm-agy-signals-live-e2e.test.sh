@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 # Live drift guard for the Antigravity CLI adapter's vendor-controlled surface:
-# process name, trust dialog, rendered busy/interrupt/exit behavior.
+# process name, trust dialog, sandboxed auto-mode proof, rendered
+# busy/interrupt/exit behavior. agy launches the way bin/fm-spawn.sh launches
+# it: inside the outer bubblewrap from bin/fm-agy-clone-lib.sh, in auto mode
+# with a per-launch settings file.
 # Opt-in because it submits real prompts (no echo provider exists for agy).
 set -u
 
@@ -54,6 +57,22 @@ cp -R "$HOME/.gemini" "$AGY_HOME/.gemini" || fail "could not stage the throwaway
 . "$ROOT/bin/fm-busy-lib.sh"
 # shellcheck source=/dev/null
 . "$ROOT/bin/fm-composer-lib.sh"
+# shellcheck source=/dev/null
+. "$ROOT/bin/fm-agy-clone-lib.sh"
+
+# The sandbox binds exist in the lab the way a spawn creates them: a status
+# file, a steering inbox, a data folder, and a per-task /tmp. The bwrap is the
+# one a spawn on this host would resolve; an empty lab config dir means the
+# default candidates (the stable Codex path, then PATH).
+mkdir -p "$LAB/config" "$LAB/inbox" "$LAB/data" "$LAB/tmp" || fail "could not create the agy sandbox binds"
+: > "$LAB/status" || fail "could not create the agy sandbox status file"
+LAB_REAL=$(cd "$LAB" && pwd -P) || fail "could not resolve the agy lab"
+AGY_BWRAP=$(fm_agy_bwrap_resolve "$LAB/config") || fail "no bwrap on this host can create agy's sandbox"
+SETTINGS="$LAB_REAL/agy-settings.json"
+fm_agy_settings_write "$SETTINGS" "$AGY_HOME" "$WORKSPACE/.git" "$LAB_REAL/status" "$LAB_REAL/inbox" "$LAB_REAL/data" \
+  || fail "could not write the agy sandbox settings"
+WRAP=$(fm_agy_wrap_words "$AGY_BWRAP" "$WORKSPACE" "$LAB_REAL/status" "$LAB_REAL/inbox" "$LAB_REAL/data" "$LAB_REAL/tmp" "$AGY_HOME" "$SETTINGS") \
+  || fail "could not build the agy sandbox wrap"
 
 "$REAL_TMUX" -L "$SOCKET" new-session -d -s "$SESSION" -n control -c "$WORKSPACE" \
   || fail "could not start the isolated tmux server"
@@ -69,7 +88,7 @@ capture() {
 # reply token would false-positive on the shell echo (including across tmux
 # wrapped rows).
 "$REAL_TMUX" -L "$SOCKET" send-keys -t "$TARGET" -l \
-  "HOME=\"$AGY_HOME\" $AGY_BIN --prompt-interactive \"Add 12345 and 67890. Reply with exactly the sum and nothing else\" --model gemini-3.8-flash-low --effort low --dangerously-skip-permissions" \
+  "HOME=\"$AGY_HOME\" $WRAP$AGY_BIN --prompt-interactive \"Add 12345 and 67890. Reply with exactly the sum and nothing else\" --model gemini-3.8-flash-low --effort low --mode auto --settings '$SETTINGS'" \
   || fail "could not type the agy launch line"
 "$REAL_TMUX" -L "$SOCKET" send-keys -t "$TARGET" Enter \
   || fail "could not submit the agy launch line"
@@ -105,6 +124,17 @@ for _ in $(seq 1 240); do
 done
 [ -n "$busy_live" ] || fail "fm_busy_agy_tail_busy never matched the real agy turn in flight"
 pass "the real agy busy footer matches fm_busy_agy_tail_busy in flight"
+
+# The spawn's readiness gate needs auto-mode proof and fails on the fallback
+# warning. Prove the matcher on the real screen, and name which of its two
+# independent signals rendered, so a vendor change to one shows up here before
+# the other one also drifts.
+fm_agy_pane_auto_fallback "$screen" && fail "the sandboxed agy launch showed the auto-mode fallback warning"
+fm_agy_pane_auto_active "$screen" || fail "fm_agy_pane_auto_active never matched the real sandboxed auto-mode screen"
+auto_signals=
+printf '%s\n' "$screen" | grep -Fq 'Auto mode: edits' && auto_signals="$auto_signals banner"
+printf '%s\n' "$screen" | grep -Eq '(^|[^[:alnum:]])auto · ' && auto_signals="$auto_signals footer"
+pass "the real sandboxed agy screen proves auto mode (signals:$auto_signals)"
 
 for _ in $(seq 1 480); do
   screen=$(capture)

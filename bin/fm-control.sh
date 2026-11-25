@@ -203,6 +203,8 @@ DATA="${FM_DATA_OVERRIDE:-$FM_HOME/data}"
 . "$SCRIPT_DIR/fm-omp-profile-lib.sh"
 # shellcheck source=bin/fm-exclude-tools-lib.sh
 . "$SCRIPT_DIR/fm-exclude-tools-lib.sh"
+# shellcheck source=bin/fm-agy-clone-lib.sh
+. "$SCRIPT_DIR/fm-agy-clone-lib.sh"
 
 POLL=${FM_CONTROL_POLL:-0.5}
 SETTLE_WAIT=${FM_CONTROL_SETTLE_WAIT:-5}
@@ -382,6 +384,9 @@ LABEL="fm-$ID"
 RECORDED_HARNESS=$(fm_meta_get "$META" harness)
 KIND=$(fm_meta_get "$META" kind)
 WT=$(fm_meta_get "$META" worktree)
+# Where a failed relaunch reports the work is kept: the worktree, except for a
+# collected agy ship, whose clone is gone and whose work is its project branch.
+WORK_AT=$WT
 [ -n "$KIND" ] || KIND=ship
 # OpenCode's composer exit key changed between its 1.x and 2.x lines; the major
 # spawn detected is recorded here so the exit command below matches the running
@@ -924,7 +929,7 @@ relaunch_rollback() {
           ;;
         dead)
           journal_write "failed:$RELAUNCH_PHASE" "rollback=prior-record-kept-agent-dead" || true
-          echo "error: $ID's agent stopped but relaunch did not reach replacement launch; no agent is running, and its work plus progress note are preserved at $WT" >&2
+          echo "error: $ID's agent stopped but relaunch did not reach replacement launch; no agent is running, and its work plus progress note are preserved at $WORK_AT" >&2
           ;;
         *)
           # The old agent was NOT proven stopped, so no replacement is coming
@@ -953,10 +958,10 @@ relaunch_rollback() {
         # reconciles. Rewriting it back to the old harness would be a second,
         # worse inaccuracy.
         journal_write "failed:$RELAUNCH_PHASE" "rollback=none-new-record-kept" || true
-        echo "error: $ID was relaunched on $TARGET_HARNESS but no running agent could be confirmed; its work is preserved at $WT" >&2
+        echo "error: $ID was relaunched on $TARGET_HARNESS but no running agent could be confirmed; its work is preserved at $WORK_AT" >&2
       else
         journal_write "failed:$RELAUNCH_PHASE" "rollback=prior-record-kept" || true
-        echo "error: $ID's agent was stopped but the replacement did not launch; no agent is running, and its work plus the recorded progress note are preserved at $WT" >&2
+        echo "error: $ID's agent was stopped but the replacement did not launch; no agent is running, and its work plus the recorded progress note are preserved at $WORK_AT" >&2
       fi
       ;;
   esac
@@ -1020,6 +1025,11 @@ resolve_relaunch_profile() {
   # transaction, where nothing has changed yet.
   fm_control_harness_supports_kind "$TARGET_HARNESS" "$KIND" \
     || die "'$TARGET_HARNESS' is not verified to run a $KIND task, so relaunching $ID onto it would stop the running agent for a launch that must be refused; choose an adapter verified for this kind"
+  # The launch owner's agy workspace rules, asked here for the same reason.
+  local agy_state agy_refusal
+  agy_state=$(cd "$STATE" 2>/dev/null && pwd -P) || die "task $ID's state directory cannot be resolved"
+  agy_refusal=$(fm_agy_relaunch_check "$agy_state" "$ID" "$META" "$KIND" "$TARGET_HARNESS") \
+    || die "$agy_refusal; nothing was stopped"
   # A model or effort chosen for the previous harness does not transfer to a
   # different one, so an explicit harness change resets both axes unless the
   # caller names them too.
@@ -1085,6 +1095,24 @@ safe_checkpoint() {
   local wt_real wt_top wt_top_real head head_ref head_ref_status status_output dirty children marker child_meta
   CHECKPOINT_LINES=()
   [ -n "$WT" ] || die "task $ID has no recorded worktree; refusing to relaunch without a recorded local copy to preserve"
+  # An agy task's private clone is never inspected with Git: the agy worker
+  # could write its config (bin/fm-agy-clone-lib.sh). Its work is either the
+  # head collection recorded, which a switch to a trusted runtime continues
+  # from, or still in the clone, which a relaunch on agy reuses in place and
+  # nothing removes; fm_agy_relaunch_check refuses every other combination.
+  if fm_agy_clone_meta_is "$META"; then
+    head=$(fm_agy_collected_head "$META")
+    if fm_agy_sha_valid "$head"; then
+      CHECKPOINT_LINES+=("agy_collected=$head")
+      WORK_AT="branch $(fm_meta_get "$META" branch) of project $(fm_meta_get "$META" project)"
+      return 0
+    fi
+    wt_real=$(cd "$STATE" 2>/dev/null && pwd -P) || die "task $ID's state directory cannot be resolved"
+    fm_agy_clone_structural_ok "$wt_real" "$ID" "$WT" \
+      || die "task $ID's agy clone $WT is missing or not its own clone; refusing to relaunch and lose track of its work"
+    CHECKPOINT_LINES+=("agy_clone=$WT" "agy_collected=none")
+    return 0
+  fi
   [ -d "$WT" ] || die "task $ID's recorded worktree $WT is missing; refusing to relaunch and lose track of its work"
   wt_real=$(cd "$WT" 2>/dev/null && pwd -P) || die "task $ID's recorded worktree $WT cannot be resolved"
   wt_top=$(git -C "$WT" rev-parse --show-toplevel 2>/dev/null) \

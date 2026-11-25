@@ -10,18 +10,27 @@
 #      fragment, and a structural agy ancestor now outranks a retained or
 #      inherited CLAUDECODE - tests/fm-harness-precedence.test.sh owns the
 #      general boundary.
-#   3. The launch carries the brief via --prompt-interactive with --model,
-#      --effort, and --dangerously-skip-permissions; a requested model a
+#   3. The launch carries the brief via --prompt-interactive with --model and
+#      --effort, always in sandboxed auto mode (`--mode auto --settings
+#      <per-task settings>`, never --dangerously-skip-permissions), inside an
+#      outer bubblewrap that the spawn probes first and that makes only the
+#      task's private clone, status file, inbox, data folder, a private /tmp,
+#      and agy's own folders writable; a bwrap that fails its probe, or a raw
+#      launch command, refuses before anything is created. A requested model a
 #      reachable `agy models` omits refuses loudly instead of wedging a pane,
 #      while a hung or unreachable listing is cut off and never blocks.
-#   4. A fresh worktree would park agy on its folder-trust dialog, so the spawn
-#      pre-registers the worktree in agy's own trustedWorkspaces store through
-#      bin/fm-agy-trust.sh (scope-refused for anything but a linked worktree
-#      of the project) and the post-launch gate is the backstop: it answers a
-#      dialog that renders anyway exactly once, never counts a busy turn as
-#      ready on an unregistered path until the dialog has been answered (the
-#      Herdr native-busy-before-dialog race), and fails the spawn with endpoint
-#      cleanup when the brief cannot be confirmed to run in the worktree.
+#   4. The workspace is a private clone under state/agy-clones/<id> with its
+#      own .git, no remote, and no alternates. A fresh clone would park agy on
+#      its folder-trust dialog, so the spawn pre-registers it in agy's own
+#      trustedWorkspaces store through bin/fm-agy-trust.sh (scope-refused for
+#      anything but this task's clone) and the post-launch gate is the
+#      backstop: it answers a dialog that renders anyway exactly once, never
+#      counts a busy turn as ready on an unregistered path until the dialog
+#      has been answered (the Herdr native-busy-before-dialog race), requires
+#      proof of auto mode (the footer's mode segment or the startup banner,
+#      either alone), fails on agy's auto-mode fallback warning, and fails the
+#      spawn with endpoint cleanup when the brief cannot be confirmed to run
+#      in the clone.
 #   5. agy is a crewmate/scout adapter only: a secondmate launch is refused,
 #      and nothing is armed as busy wiring because no writer could clear it.
 #   6. The busy signature is the pinned `esc to cancel` status row alone; the
@@ -350,48 +359,60 @@ test_herdr_malformed_and_failed_reads_stay_unknown() {
   pass "herdr exit detection: malformed and failed reads stay unknown"
 }
 
-make_agy_trust_case() {  # <name> -> "<case>|<proj>|<wt>|<home>"
-  local name=$1 case_dir proj wt home
+# The spawn drives the real bin/fm-agy-trust.sh and the fake tmux's trust
+# lookup under this base PATH, and both read agy's settings store with node,
+# which runners do not keep in the system bin dirs. Carry the directory the
+# invoking environment resolves node from, the fm-kimi-harness shape.
+NODE_BIN=$(command -v node) || fail "test needs node"
+NODE_BIN_DIR=$(dirname "$NODE_BIN")
+BASE_PATH=${FM_TEST_BASE_PATH:-$NODE_BIN_DIR:/usr/bin:/bin:/usr/sbin:/sbin}
+
+make_agy_trust_case() {  # <name> -> "<case>|<proj>|<clone>|<home>|<state>|<id>"
+  local name=$1 case_dir proj wt home state id clone
   case_dir="$TMP_ROOT/trust-$name"
   proj="$case_dir/project"
   wt="$case_dir/wt"
   home="$case_dir/home"
-  mkdir -p "$home"
+  state="$case_dir/state"
+  id="trust-$name"
+  clone="$state/agy-clones/$id"
+  mkdir -p "$home" "$clone"
   fm_git_worktree "$proj" "$wt" "wt-trust-$name"
-  printf '%s|%s|%s|%s\n' "$case_dir" "$proj" "$wt" "$home"
+  git init --quiet "$clone"
+  printf '%s|%s|%s|%s|%s|%s\n' "$case_dir" "$proj" "$clone" "$home" "$state" "$id"
 }
 
 read_agy_trust_case() {
-  IFS='|' read -r CASE_DIR PROJ_DIR WT_DIR HOME_DIR <<EOF
+  IFS='|' read -r CASE_DIR PROJ_DIR CLONE_DIR HOME_DIR STATE_DIR TASK_ID <<EOF
 $1
 EOF
 }
 
-run_agy_trust() {  # <home> <worktree> <project>
-  HOME="$1" "$TRUST" "$2" "$3" 2>&1
+run_agy_trust() {  # <home> <clone> <state> <id>
+  HOME="$1" PATH="$BASE_PATH" "$TRUST" "$2" "$3" "$4" 2>&1
 }
 
-test_agy_trust_registers_the_logical_and_resolved_worktree_paths() {
+test_agy_trust_registers_the_logical_and_resolved_clone_paths() {
   local rec store out link
   rec=$(make_agy_trust_case fresh)
   read_agy_trust_case "$rec"
   store="$HOME_DIR/.gemini/antigravity-cli/settings.json"
   mkdir -p "$(dirname "$store")"
   printf '%s\n' '{"model":"Gemini 3.8 Flash (High)","allowNonWorkspaceAccess":true,"trustedWorkspaces":["/home/someone/elsewhere"]}' > "$store"
-  link="$CASE_DIR/wt-link"
-  ln -s "$WT_DIR" "$link"
-  out=$(run_agy_trust "$HOME_DIR" "$link" "$PROJ_DIR") || fail "a fresh linked worktree must be trusted: $out"
+  link="$CASE_DIR/clone-link"
+  ln -s "$CLONE_DIR" "$link"
+  out=$(run_agy_trust "$HOME_DIR" "$link" "$STATE_DIR" "$TASK_ID") || fail "a fresh agy clone must be trusted: $out"
   assert_agy_trusted "$store" "$link" "the logical (symlinked) pane path agy compares against was not registered"
-  assert_agy_trusted "$store" "$WT_DIR" "the resolved worktree path was not registered alongside the logical one"
+  assert_agy_trusted "$store" "$CLONE_DIR" "the resolved clone path was not registered alongside the logical one"
   assert_agy_trusted "$store" "/home/someone/elsewhere" "registration dropped an existing trustedWorkspaces entry"
   [ "$(agy_store_value "$store" model)" = '"Gemini 3.8 Flash (High)"' ] \
     || fail "registration did not preserve an unrelated store key"
   [ "$(agy_store_value "$store" allowNonWorkspaceAccess)" = true ] \
     || fail "registration did not preserve an unrelated boolean key"
-  out=$(run_agy_trust "$HOME_DIR" "$link" "$PROJ_DIR") || fail "repeat registration must succeed: $out"
-  [ "$(agy_trusted_paths "$store" | grep -Fcx "$WT_DIR")" -eq 1 ] \
-    || fail "repeat registration duplicated the worktree entry"
-  pass "fm-agy-trust.sh: registers the logical and resolved worktree paths and preserves the store"
+  out=$(run_agy_trust "$HOME_DIR" "$link" "$STATE_DIR" "$TASK_ID") || fail "repeat registration must succeed: $out"
+  [ "$(agy_trusted_paths "$store" | grep -Fcx "$CLONE_DIR")" -eq 1 ] \
+    || fail "repeat registration duplicated the clone entry"
+  pass "fm-agy-trust.sh: registers the logical and resolved clone paths and preserves the store"
 }
 
 test_agy_trust_creates_a_missing_store() {
@@ -399,39 +420,51 @@ test_agy_trust_creates_a_missing_store() {
   rec=$(make_agy_trust_case nostore)
   read_agy_trust_case "$rec"
   store="$HOME_DIR/.gemini/antigravity-cli/settings.json"
-  out=$(run_agy_trust "$HOME_DIR" "$WT_DIR" "$PROJ_DIR") || fail "a missing store must be created: $out"
+  out=$(run_agy_trust "$HOME_DIR" "$CLONE_DIR" "$STATE_DIR" "$TASK_ID") || fail "a missing store must be created: $out"
   [ -f "$store" ] || fail "no settings store was created at $store"
-  assert_agy_trusted "$store" "$WT_DIR" "the worktree was not registered in the created store"
+  assert_agy_trusted "$store" "$CLONE_DIR" "the clone was not registered in the created store"
   pass "fm-agy-trust.sh: creates agy's settings store when none exists"
 }
 
 test_agy_trust_refuses_out_of_scope_paths() {
-  local rec store out rc plain before after
+  local rec store out rc plain before after other real
   rec=$(make_agy_trust_case scope)
   read_agy_trust_case "$rec"
   store="$HOME_DIR/.gemini/antigravity-cli/settings.json"
   mkdir -p "$(dirname "$store")"
   printf '%s\n' '{"trustedWorkspaces":[]}' > "$store"
-  rc=0; out=$(run_agy_trust "$HOME_DIR" "$PROJ_DIR" "$PROJ_DIR") || rc=$?
-  [ "$rc" -ne 0 ] || fail "the primary checkout must be refused"
-  assert_contains "$out" "primary checkout" "primary-checkout refusal lacked its reason"
-  assert_agy_not_trusted "$store" "$PROJ_DIR" "a refused primary checkout was still registered"
-  rc=0; out=$(run_agy_trust "$HOME_DIR" "$HOME_DIR" "$PROJ_DIR") || rc=$?
-  [ "$rc" -ne 0 ] || fail "the home directory must be refused"
-  assert_agy_not_trusted "$store" "$HOME_DIR" "a refused home directory was still registered"
-  plain="$CASE_DIR/plain"; mkdir -p "$plain"
-  rc=0; out=$(run_agy_trust "$HOME_DIR" "$plain" "$PROJ_DIR") || rc=$?
-  [ "$rc" -ne 0 ] || fail "a plain directory must be refused"
+  for other in "$PROJ_DIR" "$CASE_DIR/wt" "$HOME_DIR" "$CLONE_DIR/.git"; do
+    rc=0; out=$(run_agy_trust "$HOME_DIR" "$other" "$STATE_DIR" "$TASK_ID") || rc=$?
+    [ "$rc" -ne 0 ] || fail "'$other' is not the task's agy clone and must be refused"
+    assert_contains "$out" "refusing to pre-register agy trust" "the refusal of '$other' lacked its reason"
+    assert_agy_not_trusted "$store" "$other" "a refused path '$other' was still registered"
+  done
+  rc=0; out=$(run_agy_trust "$HOME_DIR" "$CLONE_DIR" "$STATE_DIR" other-task) || rc=$?
+  [ "$rc" -ne 0 ] || fail "another task's id must not register this task's clone"
+  plain="$STATE_DIR/agy-clones/plain"; mkdir -p "$plain"
+  rc=0; out=$(run_agy_trust "$HOME_DIR" "$plain" "$STATE_DIR" plain) || rc=$?
+  [ "$rc" -ne 0 ] || fail "a clone directory with no .git must be refused"
   assert_agy_not_trusted "$store" "$plain" "a refused plain directory was still registered"
-  rc=0; out=$(run_agy_trust "$HOME_DIR" "$WT_DIR/.git" "$PROJ_DIR") || rc=$?
-  [ "$rc" -ne 0 ] || fail "a path below the worktree root must be refused"
+  real="$CASE_DIR/elsewhere-clone"
+  git init --quiet "$real"
+  ln -s "$real" "$STATE_DIR/agy-clones/linked"
+  rc=0; out=$(run_agy_trust "$HOME_DIR" "$STATE_DIR/agy-clones/linked" "$STATE_DIR" linked) || rc=$?
+  [ "$rc" -ne 0 ] || fail "a symlinked clone slot must be refused"
+  assert_agy_not_trusted "$store" "$real" "a symlink target outside the clone root was registered"
   printf '%s\n' '{not json' > "$store"
   before=$(cat "$store")
-  rc=0; out=$(run_agy_trust "$HOME_DIR" "$WT_DIR" "$PROJ_DIR") || rc=$?
+  rc=0; out=$(run_agy_trust "$HOME_DIR" "$CLONE_DIR" "$STATE_DIR" "$TASK_ID") || rc=$?
   [ "$rc" -ne 0 ] || fail "an unparseable store must be refused"
   after=$(cat "$store")
   [ "$before" = "$after" ] || fail "an unparseable store was rewritten"
-  pass "fm-agy-trust.sh: refuses every out-of-scope path and never rewrites a broken store"
+  rm -f "$store"
+  printf '%s\n' '{"trustedWorkspaces":[]}' > "$CASE_DIR/decoy.json"
+  ln -s "$CASE_DIR/decoy.json" "$store"
+  rc=0; out=$(run_agy_trust "$HOME_DIR" "$CLONE_DIR" "$STATE_DIR" "$TASK_ID") || rc=$?
+  [ "$rc" -ne 0 ] || fail "a symlinked agy store must be refused"
+  assert_contains "$out" "is a symlink" "the symlinked-store refusal lacked its reason"
+  assert_agy_not_trusted "$CASE_DIR/decoy.json" "$CLONE_DIR" "a symlinked store redirected the write"
+  pass "fm-agy-trust.sh: refuses every path but the task's own clone and never writes a broken or linked store"
 }
 
 # The fake tmux renders an agy-shaped screen that advances through
@@ -447,6 +480,13 @@ test_agy_trust_refuses_out_of_scope_paths() {
 # FM_FAKE_AGY_RACE=1 models Herdr's native busy verdict rendering one capture
 # before the dialog paints; FM_FAKE_AGY_ANSWER=stuck models a dialog whose
 # answer never turns into a busy turn.
+# FM_FAKE_AGY_AUTO picks the auto-mode proof the busy screen shows: footer (the
+# default: the footer's `auto · ` mode segment), banner (the startup banner
+# only), none (neither), or fallback (agy's warning that auto mode is not
+# available, wrapped across two lines the way a narrow pane wraps it).
+# The fake bwrap stands in for a userns-capable bubblewrap: the spawn only
+# probes it (FM_FAKE_BWRAP_RC sets the probe's exit) and sends the wrapped
+# launch command as text, which the fake tmux records.
 make_agy_fakebin() {
   local dir=$1 fakebin
   fakebin=$(fm_fakebin "$dir")
@@ -455,16 +495,27 @@ make_agy_fakebin() {
 set -u
 printf '%s\n' "$*" >> "$FM_FAKE_TMUX_CALL_LOG"
 state=$(cat "$FM_FAKE_AGY_STATE" 2>/dev/null || true)
+fake_footer() {
+  case "${FM_FAKE_AGY_AUTO:-footer}" in
+    footer) printf 'esc to cancel                         auto · Gemini 3.8 Flash · low\n' ;;
+    *) printf 'esc to cancel                                Gemini 3.8 Flash · low\n' ;;
+  esac
+}
 fake_screen() {
   case "$state" in
     dialog)
       printf 'Accessing workspace:\n\n%s\n\nDo you trust the contents of this project?\n\nAntigravity CLI requires permission to read, edit, and execute files here.\n\n> Yes, I trust this folder\n  No, exit\n' "$FM_FAKE_PANE_PATH"
       ;;
     busy)
-      printf 'Generating...\n└ Tip: press f to see the full diff.\n\nesc to cancel                                Gemini 3.8 Flash · low\n'
+      case "${FM_FAKE_AGY_AUTO:-footer}" in
+        banner) printf 'Auto mode: edits & safe commands auto-approved\n' ;;
+        fallback) printf 'Warning: --mode auto is not available because the\nterminal sandbox is not available on this host\n' ;;
+      esac
+      printf 'Generating...\n└ Tip: press f to see the full diff.\n\n'
+      fake_footer
       ;;
     racing)
-      printf 'esc to cancel                                Gemini 3.8 Flash · low\n'
+      fake_footer
       printf 'dialog\n' > "$FM_FAKE_AGY_STATE"
       ;;
     *)
@@ -558,12 +609,17 @@ echo "fake agy must never execute" >&2
 exit 9
 SH
   chmod +x "$fakebin/agy"
+  cat > "$dir/bwrap" <<'SH'
+#!/usr/bin/env bash
+exit "${FM_FAKE_BWRAP_RC:-0}"
+SH
+  chmod +x "$dir/bwrap"
   fm_fake_exit0 "$fakebin" treehouse gh-axi gh
   printf '%s\n' "$fakebin"
 }
 
 make_agy_spawn_case() {
-  local name=$1 id=$2 case_dir home proj wt fakebin
+  local name=$1 id=$2 case_dir home proj wt fakebin clone
   case_dir="$TMP_ROOT/$name"
   home="$case_dir/home"
   proj="$case_dir/project"
@@ -579,38 +635,32 @@ Exercise Antigravity dispatch.
 Verify launch and delivery behavior.
 EOF
   printf 'agy\n' > "$home/config/crew-harness"
+  printf '%s\n' "$case_dir/fake/bwrap" > "$home/config/agy-bwrap"
   mkdir -p "$home/.gemini/antigravity-cli"
   printf '%s\n' '{"model":"Gemini 3.8 Flash (High)","trustedWorkspaces":["/home/someone/elsewhere"]}' \
     > "$home/.gemini/antigravity-cli/settings.json"
   fm_git_worktree "$proj" "$wt" "wt-$name"
+  clone="$home/state/agy-clones/$id"
   touch "$home/state/.last-watcher-beat"
   : > "$case_dir/launch.log"
   : > "$case_dir/tmux-calls.log"
   : > "$case_dir/agy.state"
-  printf '%s\n' "$case_dir|$home|$proj|$wt|$fakebin"
+  printf '%s\n' "$case_dir|$home|$proj|$clone|$fakebin"
 }
 
 read_agy_spawn_record() {
-  IFS='|' read -r CASE_DIR HOME_DIR PROJ_DIR WT_DIR FAKEBIN_DIR <<EOF
+  IFS='|' read -r CASE_DIR HOME_DIR PROJ_DIR CLONE_DIR FAKEBIN_DIR <<EOF
 $1
 EOF
 }
 
-# The spawn drives the real bin/fm-agy-trust.sh and the fake tmux's trust
-# lookup under this base PATH, and both read agy's settings store with node,
-# which runners do not keep in the system bin dirs. Carry the directory the
-# invoking environment resolves node from, the fm-kimi-harness shape.
-NODE_BIN=$(command -v node) || fail "test needs node"
-NODE_BIN_DIR=$(dirname "$NODE_BIN")
-BASE_PATH=${FM_TEST_BASE_PATH:-$NODE_BIN_DIR:/usr/bin:/bin:/usr/sbin:/sbin}
-
 run_agy_spawn() {
-  local case_dir=$1 home=$2 proj=$3 wt=$4 fakebin=$5 id=$6
+  local case_dir=$1 home=$2 proj=$3 clone=$4 fakebin=$5 id=$6
   shift 6
   HOME="$home" FM_ROOT_OVERRIDE='' FM_HOME="$home" \
     FM_STATE_OVERRIDE="$home/state" FM_DATA_OVERRIDE="$home/data" \
     FM_PROJECTS_OVERRIDE="$home/projects" FM_CONFIG_OVERRIDE="$home/config" \
-    FM_SPAWN_NO_GUARD=1 FM_FAKE_PANE_PATH="$wt" TMUX="fake,1,0" \
+    FM_SPAWN_NO_GUARD=1 FM_FAKE_PANE_PATH="$clone" TMUX="fake,1,0" \
     FM_FAKE_LAUNCH_LOG="$case_dir/launch.log" \
     FM_FAKE_TMUX_CALL_LOG="$case_dir/tmux-calls.log" \
     FM_FAKE_AGY_STATE="$case_dir/agy.state" \
@@ -621,35 +671,151 @@ run_agy_spawn() {
     FM_FAKE_AGY_ASSUME_TRUSTED="${FM_FAKE_AGY_ASSUME_TRUSTED:-0}" \
     FM_FAKE_AGY_RACE="${FM_FAKE_AGY_RACE:-0}" \
     FM_FAKE_AGY_ANSWER="${FM_FAKE_AGY_ANSWER:-works}" \
+    FM_FAKE_AGY_AUTO="${FM_FAKE_AGY_AUTO:-footer}" \
+    FM_FAKE_BWRAP_RC="${FM_FAKE_BWRAP_RC:-0}" \
     FM_AGY_READY_POLLS=4 FM_AGY_POLL_INTERVAL=0 FM_AGY_MODELS_TIMEOUT=${FM_AGY_MODELS_TIMEOUT:-1} \
     PATH="$fakebin:$BASE_PATH" \
     "$SPAWN" "$id" "$proj" --harness agy --mode no-mistakes --yolo off "$@" 2>&1
 }
 
-test_agy_launch_carries_the_brief_with_model_effort_and_autonomy() {
-  local id rec out rc launch meta
+test_agy_launch_runs_sandboxed_auto_mode_in_a_private_clone() {
+  local id rec out rc launch meta settings
   id="agy-launch-z1-$$"
   rec=$(make_agy_spawn_case launch "$id")
   read_agy_spawn_record "$rec"
-  out=$(run_agy_spawn "$CASE_DIR" "$HOME_DIR" "$PROJ_DIR" "$WT_DIR" "$FAKEBIN_DIR" "$id" \
+  out=$(run_agy_spawn "$CASE_DIR" "$HOME_DIR" "$PROJ_DIR" "$CLONE_DIR" "$FAKEBIN_DIR" "$id" \
     --model gemini-3.8-flash-low --effort low)
   rc=$?
-  expect_code 0 "$rc" "agy spawn with a listed model should succeed"
+  expect_code 0 "$rc" "agy spawn with a listed model should succeed: $out"
   launch=$(cat "$CASE_DIR/launch.log")
+  assert_contains "$launch" "'$CASE_DIR/fake/bwrap' '--die-with-parent' '--unshare-pid' '--ro-bind' '/' '/'" \
+    "agy launch did not run inside the probed outer sandbox with a read-only root"
+  assert_contains "$launch" "'--bind' '$CLONE_DIR' '$CLONE_DIR'" "agy launch did not make its private clone writable"
+  assert_contains "$launch" "'--bind' '$HOME_DIR/state/$id.status' '$HOME_DIR/state/$id.status'" \
+    "agy launch did not make its status file writable"
+  assert_contains "$launch" "'--bind' '$HOME_DIR/state/$id.inbox' '$HOME_DIR/state/$id.inbox'" \
+    "agy launch did not make its steering inbox writable"
+  assert_contains "$launch" "'--bind' '$HOME_DIR/data/$id' '$HOME_DIR/data/$id'" \
+    "agy launch did not make its task data folder writable"
+  assert_contains "$launch" "'--bind' '/tmp/fm-$id' '/tmp'" "agy launch did not give the sandbox a private /tmp"
+  assert_contains "$launch" "'--chdir' '$CLONE_DIR' '--' '$FAKEBIN_DIR/agy'" "agy launch did not start in its private clone"
+  assert_not_contains "$launch" "'--bind' '$PROJ_DIR'" "agy launch made the project checkout writable"
+  assert_not_contains "$launch" "unshare-net" "agy launch cut the network agy needs to reach its model"
   assert_contains "$launch" "$FAKEBIN_DIR/agy" "agy launch did not pin the resolved absolute binary"
   assert_contains "$launch" "--prompt-interactive" "agy launch did not carry the brief via --prompt-interactive"
   assert_contains "$launch" "--model 'gemini-3.8-flash-low'" "agy launch did not carry the requested model"
   assert_contains "$launch" "--effort 'low'" "agy launch did not carry the requested effort"
-  assert_contains "$launch" "--dangerously-skip-permissions" "agy launch omitted unattended autonomy"
+  settings="$HOME_DIR/state/$id.agy-settings.json"
+  assert_contains "$launch" "--mode auto --settings '$settings'" "agy launch did not select sandboxed auto mode with its settings"
+  assert_contains "$launch" "'--ro-bind' '$settings' '$settings'" "agy launch did not bind its settings file read-only into the sandbox"
+  assert_not_contains "$launch" "--dangerously-skip-permissions" "agy launch bypassed its permission layer"
   assert_contains "$launch" "env -u CLAUDECODE" "agy launch did not clear the inherited launcher marker"
-  assert_not_contains "$launch" "__AGYBIN__" "agy launch left its binary placeholder unsubstituted"
+  assert_not_contains "$launch" "__AGY" "agy launch left an agy placeholder unsubstituted"
   assert_not_contains "$launch" "__MODELFLAG__" "agy launch left its model placeholder unsubstituted"
   assert_not_contains "$launch" "__BRIEF__" "agy launch left its brief placeholder unsubstituted"
+  [ "$(node -e 'const s=require(process.argv[1]);process.stdout.write(String(s.allowNonWorkspaceAccess))' "$settings")" = true ] \
+    || fail "agy settings did not let the kernel sandbox, not a prompt, refuse outside writes"
+  node -e '
+const s = require(process.argv[1]);
+const [home, status, inbox, data] = process.argv.slice(2);
+const need = (list, p) => { if (!list.includes("write_file(" + p + ")")) { console.error("missing " + p); process.exit(1); } };
+need(s.permissions.allow, status); need(s.permissions.allow, inbox); need(s.permissions.allow, data);
+for (const p of [".gemini", ".config/antigravity", ".cache/antigravity"]) need(s.permissions.deny, home + "/" + p);
+' "$settings" "$HOME_DIR" "$HOME_DIR/state/$id.status" "$HOME_DIR/state/$id.inbox" "$HOME_DIR/data/$id" \
+    || fail "agy settings did not carry the task grants and the denies on agy's own folders"
   meta="$HOME_DIR/state/$id.meta"
   assert_grep 'harness=agy' "$meta" "agy meta did not record its harness"
+  assert_grep 'workspace=agy-clone' "$meta" "agy meta did not record its private-clone workspace"
+  assert_grep "worktree=$CLONE_DIR" "$meta" "agy meta did not record the clone as the task copy"
   assert_grep 'model=gemini-3.8-flash-low' "$meta" "agy meta did not record its model"
   assert_grep 'effort=low' "$meta" "agy meta did not record its effort"
-  pass "fm-spawn: agy launch carries brief, model, effort, and autonomy with cleared markers"
+  [ -d "$CLONE_DIR/.git" ] && [ ! -L "$CLONE_DIR/.git" ] || fail "the agy clone has no real .git directory of its own"
+  [ "$(git -C "$CLONE_DIR" rev-parse HEAD)" = "$(git -C "$PROJ_DIR" rev-parse HEAD)" ] \
+    || fail "the agy clone did not start at the task base"
+  [ -z "$(git -C "$CLONE_DIR" remote)" ] || fail "the agy clone kept a remote it could push or fetch through"
+  [ ! -e "$CLONE_DIR/.git/objects/info/alternates" ] || fail "the agy clone borrows objects from another repository"
+  assert_not_contains "$(git -C "$PROJ_DIR" worktree list --porcelain)" "$CLONE_DIR" \
+    "the agy clone is a linked worktree of the project"
+  pass "fm-spawn: agy runs in sandboxed auto mode inside the outer sandbox, in a private clone"
+}
+
+test_agy_footer_or_banner_alone_proves_auto_mode() {
+  local id rec out rc
+  id="agy-banner-z15-$$"
+  rec=$(make_agy_spawn_case banner "$id")
+  read_agy_spawn_record "$rec"
+  out=$(FM_FAKE_AGY_AUTO=banner run_agy_spawn "$CASE_DIR" "$HOME_DIR" "$PROJ_DIR" "$CLONE_DIR" "$FAKEBIN_DIR" "$id" \
+    --model gemini-3.8-flash-low)
+  rc=$?
+  expect_code 0 "$rc" "the startup banner alone must prove sandboxed auto mode: $out"
+  pass "fm-spawn: either auto-mode signal alone carries the readiness verdict"
+}
+
+test_agy_auto_mode_fallback_fails_the_spawn() {
+  local id rec out rc
+  id="agy-fallback-z16-$$"
+  rec=$(make_agy_spawn_case fallback "$id")
+  read_agy_spawn_record "$rec"
+  rc=0
+  out=$(FM_FAKE_AGY_AUTO=fallback run_agy_spawn "$CASE_DIR" "$HOME_DIR" "$PROJ_DIR" "$CLONE_DIR" "$FAKEBIN_DIR" "$id" \
+    --model gemini-3.8-flash-low) || rc=$?
+  [ "$rc" -ne 0 ] || fail "agy's auto-mode fallback warning must fail the spawn"
+  assert_contains "$out" "sandboxed auto mode is not available on this host" "the fallback failure lacked its reason"
+  assert_not_contains "$out" "spawned $id" "a fallback launch still reported a successful spawn"
+  assert_contains "$(cat "$CASE_DIR/tmux-calls.log")" "kill-window" "a fallback launch left its endpoint running"
+  pass "fm-spawn: agy's auto-mode fallback warning fails the spawn and closes the endpoint"
+}
+
+test_agy_unconfirmed_auto_mode_fails_the_spawn() {
+  local id rec out rc
+  id="agy-noauto-z17-$$"
+  rec=$(make_agy_spawn_case noauto "$id")
+  read_agy_spawn_record "$rec"
+  rc=0
+  out=$(FM_FAKE_AGY_AUTO=none run_agy_spawn "$CASE_DIR" "$HOME_DIR" "$PROJ_DIR" "$CLONE_DIR" "$FAKEBIN_DIR" "$id" \
+    --model gemini-3.8-flash-low) || rc=$?
+  [ "$rc" -ne 0 ] || fail "a busy turn with no auto-mode proof must not pass the gate"
+  assert_contains "$out" "sandboxed auto mode was not confirmed" "the unconfirmed-mode failure lacked its reason"
+  assert_contains "$(cat "$CASE_DIR/tmux-calls.log")" "kill-window" "an unconfirmed launch left its endpoint running"
+  pass "fm-spawn: a busy agy turn without auto-mode proof fails the spawn"
+}
+
+test_agy_failing_sandbox_refuses_before_anything_is_created() {
+  local id rec out rc
+  id="agy-nobwrap-z18-$$"
+  rec=$(make_agy_spawn_case nobwrap "$id")
+  read_agy_spawn_record "$rec"
+  rc=0
+  out=$(FM_FAKE_BWRAP_RC=1 run_agy_spawn "$CASE_DIR" "$HOME_DIR" "$PROJ_DIR" "$CLONE_DIR" "$FAKEBIN_DIR" "$id" \
+    --model gemini-3.8-flash-low) || rc=$?
+  [ "$rc" -ne 0 ] || fail "a bwrap that fails its namespace probe must refuse the spawn"
+  assert_contains "$out" "$CASE_DIR/fake/bwrap" "the refusal did not name the bwrap it tried"
+  assert_contains "$out" "refusing to launch agy for task $id without its sandbox" "the refusal lacked its reason"
+  [ -s "$CASE_DIR/launch.log" ] && fail "a failing sandbox still produced a launch command" || true
+  assert_not_contains "$(cat "$CASE_DIR/tmux-calls.log")" "new-window" "a failing sandbox still created an endpoint"
+  [ ! -e "$CLONE_DIR" ] || fail "a failing sandbox still created the agy clone"
+  [ ! -e "$HOME_DIR/state/$id.meta" ] || fail "a failing sandbox still published a task record"
+  printf 'bwrap\n' > "$HOME_DIR/config/agy-bwrap"
+  rc=0
+  out=$(run_agy_spawn "$CASE_DIR" "$HOME_DIR" "$PROJ_DIR" "$CLONE_DIR" "$FAKEBIN_DIR" "$id" \
+    --model gemini-3.8-flash-low) || rc=$?
+  [ "$rc" -ne 0 ] || fail "a relative configured bwrap must refuse the spawn"
+  assert_contains "$out" "must name one absolute bwrap path" "the relative-path refusal lacked its reason"
+  pass "fm-spawn: an agy launch with no working sandbox refuses with a named reason before anything is created"
+}
+
+test_agy_raw_launch_is_refused() {
+  local id rec out rc
+  id="agy-raw-z19-$$"
+  rec=$(make_agy_spawn_case raw "$id")
+  read_agy_spawn_record "$rec"
+  rc=0
+  out=$(run_agy_spawn "$CASE_DIR" "$HOME_DIR" "$PROJ_DIR" "$CLONE_DIR" "$FAKEBIN_DIR" "$id" \
+    --harness 'agy --dangerously-skip-permissions') || rc=$?
+  [ "$rc" -ne 0 ] || fail "a raw agy launch command must be refused"
+  assert_contains "$out" "a raw agy launch command would run it outside its sandbox" "the raw-launch refusal lacked its reason"
+  [ -s "$CASE_DIR/launch.log" ] && fail "a refused raw launch still produced a launch command" || true
+  pass "fm-spawn: a raw agy launch command is refused"
 }
 
 test_agy_effort_xhigh_is_recorded_but_omitted() {
@@ -657,7 +823,7 @@ test_agy_effort_xhigh_is_recorded_but_omitted() {
   id="agy-xhigh-z2-$$"
   rec=$(make_agy_spawn_case xhigh "$id")
   read_agy_spawn_record "$rec"
-  out=$(run_agy_spawn "$CASE_DIR" "$HOME_DIR" "$PROJ_DIR" "$WT_DIR" "$FAKEBIN_DIR" "$id" \
+  out=$(run_agy_spawn "$CASE_DIR" "$HOME_DIR" "$PROJ_DIR" "$CLONE_DIR" "$FAKEBIN_DIR" "$id" \
     --model gemini-3.8-flash-low --effort xhigh)
   rc=$?
   expect_code 0 "$rc" "agy spawn with an unsupported effort should still succeed"
@@ -674,7 +840,7 @@ test_agy_unlisted_model_refuses_before_pane_creation() {
   rec=$(make_agy_spawn_case badmodel "$id")
   read_agy_spawn_record "$rec"
   rc=0
-  out=$(run_agy_spawn "$CASE_DIR" "$HOME_DIR" "$PROJ_DIR" "$WT_DIR" "$FAKEBIN_DIR" "$id" \
+  out=$(run_agy_spawn "$CASE_DIR" "$HOME_DIR" "$PROJ_DIR" "$CLONE_DIR" "$FAKEBIN_DIR" "$id" \
     --model gemini-3.8-flash) || rc=$?
   [ "$rc" -ne 0 ] || fail "an unlisted agy model should refuse the spawn"
   assert_contains "$out" "not listed by 'agy models'" "unlisted model refusal lacked its concrete reason"
@@ -688,7 +854,7 @@ test_agy_unreachable_listing_launches_unvalidated() {
   rec=$(make_agy_spawn_case nolisting "$id")
   read_agy_spawn_record "$rec"
   rc=0
-  out=$(FM_FAKE_AGY_MODELS_FAIL=1 run_agy_spawn "$CASE_DIR" "$HOME_DIR" "$PROJ_DIR" "$WT_DIR" \
+  out=$(FM_FAKE_AGY_MODELS_FAIL=1 run_agy_spawn "$CASE_DIR" "$HOME_DIR" "$PROJ_DIR" "$CLONE_DIR" \
     "$FAKEBIN_DIR" "$id" --model gemini-3.8-flash-low) || rc=$?
   expect_code 0 "$rc" "an unreachable model listing must not block the spawn"
   [ -s "$CASE_DIR/launch.log" ] || fail "an unreachable listing produced no launch command"
@@ -703,7 +869,7 @@ test_agy_hung_listing_is_cut_off_and_launches() {
   read_agy_spawn_record "$rec"
   rc=0
   started=$(date +%s)
-  out=$(FM_FAKE_AGY_MODELS_HANG=1 run_agy_spawn "$CASE_DIR" "$HOME_DIR" "$PROJ_DIR" "$WT_DIR" \
+  out=$(FM_FAKE_AGY_MODELS_HANG=1 run_agy_spawn "$CASE_DIR" "$HOME_DIR" "$PROJ_DIR" "$CLONE_DIR" \
     "$FAKEBIN_DIR" "$id" --model gemini-3.8-flash-low) || rc=$?
   elapsed=$(( $(date +%s) - started ))
   expect_code 0 "$rc" "a hung model listing must not block the spawn"
@@ -723,7 +889,7 @@ test_agy_zero_model_timeout_is_clamped_to_the_default_bound() {
   rc=0
   started=$(date +%s)
   out=$(FM_FAKE_AGY_MODELS_HANG=1 FM_AGY_MODELS_TIMEOUT=0 \
-    run_agy_spawn "$CASE_DIR" "$HOME_DIR" "$PROJ_DIR" "$WT_DIR" \
+    run_agy_spawn "$CASE_DIR" "$HOME_DIR" "$PROJ_DIR" "$CLONE_DIR" \
     "$FAKEBIN_DIR" "$id" --model gemini-3.8-flash-low) || rc=$?
   elapsed=$(( $(date +%s) - started ))
   expect_code 0 "$rc" "a hung listing with a zero bound must not block the spawn"
@@ -741,19 +907,19 @@ count_enter_sends() {  # <tmux-call-log>
   grep -c '^send-keys -t [^ ]* Enter$' "$1" || true
 }
 
-test_agy_fresh_worktree_is_pre_trusted_and_launches_without_a_dialog() {
+test_agy_fresh_clone_is_pre_trusted_and_launches_without_a_dialog() {
   local id rec out rc enters store
   id="agy-trust-z9-$$"
   rec=$(make_agy_spawn_case trust "$id")
   read_agy_spawn_record "$rec"
   store="$HOME_DIR/.gemini/antigravity-cli/settings.json"
-  out=$(run_agy_spawn "$CASE_DIR" "$HOME_DIR" "$PROJ_DIR" "$WT_DIR" "$FAKEBIN_DIR" "$id" \
+  out=$(run_agy_spawn "$CASE_DIR" "$HOME_DIR" "$PROJ_DIR" "$CLONE_DIR" "$FAKEBIN_DIR" "$id" \
     --model gemini-3.8-flash-low)
   rc=$?
-  expect_code 0 "$rc" "an agy spawn into a fresh worktree should succeed"
+  expect_code 0 "$rc" "an agy spawn into a fresh clone should succeed"
   assert_contains "$out" "spawned $id harness=agy" "agy spawn did not report success"
-  assert_not_contains "$out" "could not pre-register" "a legitimate worktree failed trust pre-registration"
-  assert_agy_trusted "$store" "$WT_DIR" "the spawn did not pre-register the worktree in agy's trust store"
+  assert_not_contains "$out" "could not pre-register" "a legitimate clone failed trust pre-registration"
+  assert_agy_trusted "$store" "$CLONE_DIR" "the spawn did not pre-register the clone in agy's trust store"
   assert_agy_trusted "$store" "/home/someone/elsewhere" "the spawn dropped an existing trustedWorkspaces entry"
   [ "$(agy_store_value "$store" model)" = '"Gemini 3.8 Flash (High)"' ] \
     || fail "the spawn did not preserve an unrelated agy setting"
@@ -761,10 +927,10 @@ test_agy_fresh_worktree_is_pre_trusted_and_launches_without_a_dialog() {
     || fail "the spawn reported success before the pane reached a busy turn (state: $(cat "$CASE_DIR/agy.state"))"
   enters=$(count_enter_sends "$CASE_DIR/tmux-calls.log")
   [ "$enters" -eq 1 ] \
-    || fail "a pre-trusted worktree must receive only the launch Enter, got $enters Enter sends"
+    || fail "a pre-trusted clone must receive only the launch Enter, got $enters Enter sends"
   assert_not_contains "$(cat "$CASE_DIR/tmux-calls.log")" "kill-window" \
     "a successful agy spawn must never tear down the endpoint it just launched"
-  pass "fm-spawn: agy pre-registers the worktree and launches straight into a busy turn"
+  pass "fm-spawn: agy pre-registers the clone and launches straight into a busy turn"
 }
 
 test_agy_dialog_despite_registration_is_answered_once() {
@@ -772,7 +938,7 @@ test_agy_dialog_despite_registration_is_answered_once() {
   id="agy-vendor-z10-$$"
   rec=$(make_agy_spawn_case vendor-dialog "$id")
   read_agy_spawn_record "$rec"
-  out=$(FM_FAKE_AGY_IGNORE_TRUST=1 run_agy_spawn "$CASE_DIR" "$HOME_DIR" "$PROJ_DIR" "$WT_DIR" \
+  out=$(FM_FAKE_AGY_IGNORE_TRUST=1 run_agy_spawn "$CASE_DIR" "$HOME_DIR" "$PROJ_DIR" "$CLONE_DIR" \
     "$FAKEBIN_DIR" "$id" --model gemini-3.8-flash-low)
   rc=$?
   expect_code 0 "$rc" "an agy spawn whose dialog renders despite registration should succeed"
@@ -792,7 +958,7 @@ test_agy_unregistered_path_ignores_busy_until_the_dialog_is_answered() {
   store="$HOME_DIR/.gemini/antigravity-cli/settings.json"
   printf '%s\n' '{not json' > "$store"
   before=$(cat "$store")
-  out=$(FM_FAKE_AGY_RACE=1 run_agy_spawn "$CASE_DIR" "$HOME_DIR" "$PROJ_DIR" "$WT_DIR" \
+  out=$(FM_FAKE_AGY_RACE=1 run_agy_spawn "$CASE_DIR" "$HOME_DIR" "$PROJ_DIR" "$CLONE_DIR" \
     "$FAKEBIN_DIR" "$id" --model gemini-3.8-flash-low)
   rc=$?
   expect_code 0 "$rc" "an agy spawn that meets the dialog after a premature busy verdict should still succeed"
@@ -816,10 +982,10 @@ test_agy_unregistered_path_without_a_dialog_fails_the_spawn() {
   store="$HOME_DIR/.gemini/antigravity-cli/settings.json"
   printf '%s\n' '{not json' > "$store"
   rc=0
-  out=$(FM_FAKE_AGY_ASSUME_TRUSTED=1 run_agy_spawn "$CASE_DIR" "$HOME_DIR" "$PROJ_DIR" "$WT_DIR" \
+  out=$(FM_FAKE_AGY_ASSUME_TRUSTED=1 run_agy_spawn "$CASE_DIR" "$HOME_DIR" "$PROJ_DIR" "$CLONE_DIR" \
     "$FAKEBIN_DIR" "$id" --model gemini-3.8-flash-low) || rc=$?
   [ "$rc" -ne 0 ] || fail "a busy verdict on an unregistered path with no dialog must not pass the gate"
-  assert_contains "$out" "never showed its folder-trust dialog on an unregistered worktree" \
+  assert_contains "$out" "never showed its folder-trust dialog on an unregistered clone" \
     "the failure did not name the unconfirmed workspace"
   assert_not_contains "$out" "spawned $id" "an unconfirmed workspace still reported a successful spawn"
   [ "$(count_enter_sends "$CASE_DIR/tmux-calls.log")" -eq 1 ] \
@@ -837,7 +1003,7 @@ test_agy_pre_trusted_path_that_never_turns_busy_fails_the_spawn() {
   rec=$(make_agy_spawn_case idle "$id")
   read_agy_spawn_record "$rec"
   rc=0
-  out=$(FM_FAKE_AGY_IGNORE_TRUST=1 FM_FAKE_AGY_ANSWER=stuck run_agy_spawn "$CASE_DIR" "$HOME_DIR" "$PROJ_DIR" "$WT_DIR" \
+  out=$(FM_FAKE_AGY_IGNORE_TRUST=1 FM_FAKE_AGY_ANSWER=stuck run_agy_spawn "$CASE_DIR" "$HOME_DIR" "$PROJ_DIR" "$CLONE_DIR" \
     "$FAKEBIN_DIR" "$id" --model gemini-3.8-flash-low) || rc=$?
   [ "$rc" -ne 0 ] || fail "a dialog that never turns into a busy turn must fail the spawn"
   assert_contains "$out" "did not start processing its brief after the folder-trust dialog was answered" \
@@ -856,7 +1022,7 @@ test_agy_missing_binary_refuses_before_pane_creation() {
   read_agy_spawn_record "$rec"
   rm "$FAKEBIN_DIR/agy"
   rc=0
-  out=$(run_agy_spawn "$CASE_DIR" "$HOME_DIR" "$PROJ_DIR" "$WT_DIR" "$FAKEBIN_DIR" "$id") || rc=$?
+  out=$(run_agy_spawn "$CASE_DIR" "$HOME_DIR" "$PROJ_DIR" "$CLONE_DIR" "$FAKEBIN_DIR" "$id") || rc=$?
   [ "$rc" -ne 0 ] || fail "a missing agy executable should refuse the spawn"
   assert_contains "$out" "agy executable not found on PATH" "missing agy diagnostic lacked its concrete reason"
   [ -s "$CASE_DIR/launch.log" ] && fail "a missing agy executable created a launch command" || true
@@ -885,7 +1051,7 @@ test_agy_spawn_arms_no_busy_wiring() {
   id="agy-nowiring-z7-$$"
   rec=$(make_agy_spawn_case nowiring "$id")
   read_agy_spawn_record "$rec"
-  out=$(run_agy_spawn "$CASE_DIR" "$HOME_DIR" "$PROJ_DIR" "$WT_DIR" "$FAKEBIN_DIR" "$id" \
+  out=$(run_agy_spawn "$CASE_DIR" "$HOME_DIR" "$PROJ_DIR" "$CLONE_DIR" "$FAKEBIN_DIR" "$id" \
     --model gemini-3.8-flash-low)
   rc=$?
   expect_code 0 "$rc" "agy spawn should succeed"
@@ -893,9 +1059,10 @@ test_agy_spawn_arms_no_busy_wiring() {
   [ -e "$statedir/$id.busy-gen" ] && fail "agy spawn armed a busy generation nothing could clear" || true
   for sidecar in "$statedir/$id.agy-"*; do
     [ -e "$sidecar" ] || continue
+    [ "$sidecar" = "$statedir/$id.agy-settings.json" ] && continue
     fail "agy spawn left an adapter sidecar behind: $sidecar"
   done
-  pass "fm-spawn: agy arms no busy wiring and writes no sidecar"
+  pass "fm-spawn: agy arms no busy wiring and writes no sidecar beyond its sandbox settings"
 }
 
 test_agy_ancestry_detects_the_native_command_name
@@ -911,16 +1078,21 @@ test_herdr_registered_status_over_a_shell_only_pane_is_stale_not_live
 test_herdr_shell_first_with_live_registry_stays_live
 test_herdr_lone_unregistered_pane_is_agent_free
 test_herdr_malformed_and_failed_reads_stay_unknown
-test_agy_launch_carries_the_brief_with_model_effort_and_autonomy
+test_agy_launch_runs_sandboxed_auto_mode_in_a_private_clone
+test_agy_footer_or_banner_alone_proves_auto_mode
+test_agy_auto_mode_fallback_fails_the_spawn
+test_agy_unconfirmed_auto_mode_fails_the_spawn
+test_agy_failing_sandbox_refuses_before_anything_is_created
+test_agy_raw_launch_is_refused
 test_agy_effort_xhigh_is_recorded_but_omitted
 test_agy_unlisted_model_refuses_before_pane_creation
 test_agy_unreachable_listing_launches_unvalidated
 test_agy_hung_listing_is_cut_off_and_launches
 test_agy_zero_model_timeout_is_clamped_to_the_default_bound
-test_agy_trust_registers_the_logical_and_resolved_worktree_paths
+test_agy_trust_registers_the_logical_and_resolved_clone_paths
 test_agy_trust_creates_a_missing_store
 test_agy_trust_refuses_out_of_scope_paths
-test_agy_fresh_worktree_is_pre_trusted_and_launches_without_a_dialog
+test_agy_fresh_clone_is_pre_trusted_and_launches_without_a_dialog
 test_agy_dialog_despite_registration_is_answered_once
 test_agy_unregistered_path_ignores_busy_until_the_dialog_is_answered
 test_agy_unregistered_path_without_a_dialog_fails_the_spawn

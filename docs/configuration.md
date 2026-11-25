@@ -107,6 +107,7 @@ Each effective `FM_HOME` contains private operational directories.
 - One-shot Bearings reconcile requests under `state/reconcile-notify/`.
 - Private secondmate config-reread generations with their retry and quarantine state.
 - Per-task steering-inbox records under `state/<id>.inbox/` (`bin/fm-task-inbox-lib.sh`).
+- Private agy clones under `state/agy-clones/<id>/` and per-launch agy settings in `state/<id>.agy-settings.json` (`bin/fm-agy-clone-lib.sh`).
 - Parent-owned secondmate pending-reply records under `state/pending-replies/` (`bin/fm-pending-reply-lib.sh`).
 
 `config/` holds local gitignored operating choices, including explicit extension bindings under `config/extensions.d/`.
@@ -116,6 +117,8 @@ Firstmate reads these clones, but changes them only through the narrow guarded a
 Untracked files and directories whose names begin with `scratchpad` are also gitignored, so temporary scratch does not make porcelain-based secondmate sync guards treat a home as dirty.
 
 ### Format and lifecycle references
+
+- `bin/fm-agy-clone-lib.sh` owns the agy task-metadata keys `workspace=agy-clone` and `agy_collected=<sha>`.
 
 - `bin/fm-spawn.sh` owns the base task-metadata fields it emits, while the runtime-backend section below owns backend-specific fields and selector interpretation.
 
@@ -1203,7 +1206,7 @@ muse also needs a worker-reachable credential before spawning, and the portable 
 gemini is likewise refused for secondmates because it has no primary supervision protocol; [its adapter reference](../.agents/skills/harness-adapters/references/harness/gemini.md) owns the credential precondition, canonical-launch wiring, and raw-launch limitations.
 rovo is likewise verified for crewmate and scout launches ONLY, refused for a secondmate for the same reason - no turn-end hook and no primary supervision protocol; [`docs/verification/rovo.md`](verification/rovo.md) owns that evidence, including the OAuth token's silent background refresh from a stored refresh token and both tmux and herdr pane liveness (herdr placement is verified live, with a Herdr-side agent-detection gap left open for recovery classification).
 
-agy is likewise verified for crewmate and scout launches ONLY, refused for a secondmate for the same reason - no hook surface and no primary supervision protocol; [`docs/verification/agy.md`](verification/agy.md) owns that evidence, including the spawn-time worktree trust pre-registration through `bin/fm-agy-trust.sh` and Herdr's native agy pane recognition.
+agy is likewise verified for crewmate and scout launches ONLY, refused for a secondmate for the same reason - no hook surface and no primary supervision protocol; [`docs/verification/agy.md`](verification/agy.md) owns that evidence, including the spawn-time private-clone trust pre-registration through `bin/fm-agy-trust.sh` and Herdr's native agy pane recognition.
 devin is verified for crewmate and scout launches only; a secondmate is refused because Devin has no verified primary supervision protocol.
 
 Its private worker config disables Claude Code imports (including the captain's hooks) and, unless the home sets `config/keep-ai-trailers` (see "Commit attribution"), Devin commit attribution without editing user or project config; [`fm-devin-config.sh`](../bin/fm-devin-config.sh) owns these enforced settings and [Devin verification](verification/devin.md) owns the live evidence and observed model availability.
@@ -1389,6 +1392,17 @@ Any other content, an unreadable or non-regular file, or a dangling symlink refu
 Changes take effect at the next launch without a restart.
 The file is not inherited into secondmate homes; configure it separately in each home that should also restrict its own Codex workers.
 `backend=t3code` always runs Codex at T3's `full-access`, so it refuses `restricted` before mutation; [`t3code-backend.md`](t3code-backend.md#active-limits) owns that backend limit.
+
+## agy sandbox (config/agy-bwrap)
+
+Every agy ship or scout runs inside an outer bubblewrap sandbox, and the launch refuses when no bubblewrap on the host can create it; `bin/fm-agy-clone-lib.sh` owns the sandbox and why it is needed.
+The optional local, gitignored `config/agy-bwrap` names one absolute bubblewrap path, and then only that path is tried.
+Without the file, the launch tries the stable Codex path `~/.codex/packages/standalone/current/codex-resources/bwrap` first and then every `bwrap` on `PATH`.
+Ubuntu's restriction on unprivileged user namespaces makes a stock `/usr/bin/bwrap` fail the probe, while the Codex copy passes under the `codex-bwrap` AppArmor profile, which matches any `*/codex-resources/bwrap` path and so survives Codex updates.
+Comment and blank lines are ignored; any other content than one absolute path refuses the launch.
+The namespace probe runs on every launch and relaunch, so a change takes effect at the next launch without a restart.
+`bin/fm-agy-clone.sh bwrap` prints the path a launch would use now, or each candidate and why it failed.
+The file is not inherited into secondmate homes.
 
 ## Persistent managed-policy failover
 

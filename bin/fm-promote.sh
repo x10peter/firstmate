@@ -221,6 +221,12 @@ if ! fm_backlog_record_present "$META" "task record" "$STATE"; then
   exit 1
 fi
 grep -qx 'kind=scout' "$META" || { echo "error: task $ID is not a scout task (kind=scout not in meta)" >&2; exit 1; }
+# fm-dod-lib.sh sources bin/fm-agy-clone-lib.sh. An agy scout's sandbox cannot
+# deliver and its clone is scratch, so it is never promoted in place.
+if fm_agy_clone_meta_is "$META"; then
+  echo "error: task $ID is an agy scout in a private clone, which cannot become a ship in place; dispatch the implementation as a new ship task instead" >&2
+  exit 1
+fi
 
 # Unlike the mode and yolo above, the forge is not a per-task decision: it is the
 # captain's project binding, so promotion takes it from the registry rather than
@@ -338,7 +344,7 @@ EOF
 }
 mkdir -p "$DATA/$ID"
 [ ! -d "$INSTRUCTIONS" ] || { echo "error: ship instructions path is a directory: $INSTRUCTIONS" >&2; exit 1; }
-TMP="$DATA/$ID/.ship-instructions.md.${BASHPID:-$$}"
+TMP=$(mktemp "$DATA/$ID/.ship-instructions.md.XXXXXX") || { echo "error: could not stage ship instructions in $DATA/$ID" >&2; exit 1; }
 {
   cat <<EOF
 Your scout task has been promoted to a ship task, mode=$MODE. Your window, worktree, and context stay as they are; only the contract below changes.
@@ -362,7 +368,7 @@ TMP=
 # The current worker receives the instructions through fm-send, but a replacement
 # worker is launched from brief.md. Publish the same explicit precedence contract
 # there so a later relaunch cannot revive the original scout delivery rules.
-BRIEF_REPLACEMENT="$DATA/$ID/.brief.md.promote.${BASHPID:-$$}"
+BRIEF_REPLACEMENT=$(mktemp "$DATA/$ID/.brief.md.promote.XXXXXX") || { echo "error: could not stage the promoted brief in $DATA/$ID" >&2; exit 1; }
 {
   cat "$SCOUT_BRIEF"
   printf '\n\n'

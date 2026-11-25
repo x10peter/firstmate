@@ -1,0 +1,320 @@
+#!/usr/bin/env bash
+# Behavior tests for an agy worker's private clone after the worker wrote it:
+# collection (bin/fm-agy-clone.sh collect), the landed-work test teardown
+# applies to it, and the done-line verdict.
+#
+# The facts pinned here are the ones a regression would turn into lost work or
+# into firstmate running a program the agy worker planted:
+#   1. Collection copies exactly the head the last done line names into the
+#      project, creates or fast-forwards the task branch to it, records
+#      agy_collected=<sha>, and removes the clone and its settings file. A
+#      re-run converges.
+#   2. A head the done line does not name, a non-fast-forward of the branch,
+#      or a branch checked out in a project worktree is refused, and nothing is
+#      recorded or removed.
+#   3. Programs planted in the clone's Git config and hooks never run during
+#      collection; a positive control proves the plant itself is live.
+#   4. Teardown refuses an agy ship clone that collection did not record,
+#      never runs Git in it, and removes it once collected.
+#   5. An agy ship's done line is never accepted as delivery: its reason names
+#      collection first, then the relaunch onto a trusted runtime.
+set -u
+
+# shellcheck source=tests/lib.sh
+. "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
+fm_git_identity fmtest fmtest@example.invalid
+
+COLLECT="$ROOT/bin/fm-agy-clone.sh"
+TEARDOWN="$ROOT/bin/fm-teardown.sh"
+TMP_ROOT=$(fm_test_tmproot fm-agy-clone)
+ID=agy-c1
+
+# make_case <name>: a firstmate home whose task $ID is an agy ship with one
+# commit in its private clone and a done line naming that head. Sets CASE,
+# HOME_DIR, STATE_REAL, PROJ, CLONE, HEAD_SHA.
+make_case() {
+  CASE="$TMP_ROOT/$1"
+  HOME_DIR="$CASE/home"
+  PROJ="$CASE/project"
+  mkdir -p "$HOME_DIR/state/agy-clones" "$HOME_DIR/data/$ID" "$HOME_DIR/config" "$CASE/fakebin"
+  STATE_REAL=$(cd "$HOME_DIR/state" && pwd -P)
+  CLONE="$STATE_REAL/agy-clones/$ID"
+  git init -q -b main "$PROJ"
+  git -C "$PROJ" commit -q --allow-empty -m base
+  git init -q "$CLONE"
+  git -C "$CLONE" fetch -q "$PROJ" main:refs/fm-agy-base
+  git -C "$CLONE" checkout -q -b "fm/$ID" refs/fm-agy-base
+  git -C "$CLONE" update-ref -d refs/fm-agy-base
+  printf 'agy work\n' > "$CLONE/work.txt"
+  git -C "$CLONE" add work.txt
+  git -C "$CLONE" commit -q -m "agy work"
+  HEAD_SHA=$(git -C "$CLONE" rev-parse HEAD)
+  printf '{}\n' > "$STATE_REAL/$ID.agy-settings.json"
+  fm_write_meta "$STATE_REAL/$ID.meta" \
+    "window=firstmate:fm-$ID" \
+    "endpoint_task_id=$ID" \
+    "worktree=$CLONE" \
+    "workspace=agy-clone" \
+    "project=$PROJ" \
+    "branch=fm/$ID" \
+    "harness=agy" \
+    "kind=ship" \
+    "mode=no-mistakes" \
+    "yolo=off" \
+    "spawn_gen=agy-clone-test"
+  printf 'done [at=1]: ready on fm/%s head=%s\n' "$ID" "$HEAD_SHA" > "$STATE_REAL/$ID.status"
+  touch "$STATE_REAL/.last-watcher-beat"
+}
+
+run_collect() {  # [<sha>]
+  FM_HOME="$HOME_DIR" "$COLLECT" collect "$ID" "$@" 2>&1
+}
+
+project_branch() {
+  git -C "$PROJ" rev-parse --verify --quiet "refs/heads/fm/$ID" 2>/dev/null || true
+}
+
+assert_nothing_collected() {  # <context>
+  [ -z "$(project_branch)" ] || fail "$1: the task branch was written in the project"
+  assert_no_grep 'agy_collected=' "$STATE_REAL/$ID.meta" "$1: a collected head was recorded"
+  [ -d "$CLONE/.git" ] || fail "$1: the clone was removed"
+  [ -z "$(git -C "$PROJ" for-each-ref refs/fm-agy-collect)" ] || fail "$1: the temporary collection ref was left behind"
+}
+
+test_collect_copies_the_named_head_records_it_and_removes_the_clone() {
+  local out rc
+  make_case happy
+  out=$(run_collect "$HEAD_SHA"); rc=$?
+  expect_code 0 "$rc" "collecting the named head should succeed: $out"
+  [ "$(project_branch)" = "$HEAD_SHA" ] || fail "the task branch in the project is not the collected head"
+  [ "$(git -C "$PROJ" show "fm/$ID:work.txt")" = "agy work" ] || fail "the collected commit lost its content"
+  assert_grep "agy_collected=$HEAD_SHA" "$STATE_REAL/$ID.meta" "collection did not record the collected head"
+  [ ! -e "$CLONE" ] || fail "collection left the agy clone behind"
+  [ ! -e "$STATE_REAL/$ID.agy-settings.json" ] || fail "collection left the agy settings file behind"
+  [ -z "$(git -C "$PROJ" for-each-ref refs/fm-agy-collect)" ] || fail "collection left its temporary ref behind"
+  assert_contains "$out" "fm-control.sh $ID relaunch --harness" "collection did not name the relaunch that continues the task"
+  out=$(run_collect); rc=$?
+  expect_code 0 "$rc" "a repeat collection should converge: $out"
+  pass "fm-agy-clone collect: copies the named head, records it, removes the clone, and converges on a re-run"
+}
+
+test_collect_fast_forwards_an_existing_branch() {
+  local out rc
+  make_case fastforward
+  git -C "$PROJ" branch "fm/$ID" main
+  out=$(run_collect); rc=$?
+  expect_code 0 "$rc" "collecting a fast-forward of the existing branch should succeed: $out"
+  [ "$(project_branch)" = "$HEAD_SHA" ] || fail "the existing branch was not fast-forwarded to the collected head"
+  pass "fm-agy-clone collect: fast-forwards an existing task branch"
+}
+
+test_collect_refuses_a_head_the_done_line_does_not_name() {
+  local out rc other
+  make_case mismatch
+  other=$(git -C "$PROJ" rev-parse main)
+  rc=0; out=$(run_collect "$other") || rc=$?
+  [ "$rc" -ne 0 ] || fail "a head the done line does not name must be refused"
+  assert_contains "$out" "refusing to collect a head the worker did not report" "the mismatch refusal lacked its reason"
+  assert_nothing_collected "a mismatched head"
+  printf 'done [at=2]: ready, no head named\n' >> "$STATE_REAL/$ID.status"
+  rc=0; out=$(run_collect) || rc=$?
+  [ "$rc" -ne 0 ] || fail "a last done line that names no head must be refused"
+  assert_contains "$out" "names no head=<full sha>" "the no-head refusal lacked its reason"
+  assert_nothing_collected "a done line with no head"
+  pass "fm-agy-clone collect: refuses any head but the one the last done line names"
+}
+
+test_collect_refuses_a_head_missing_from_the_clone() {
+  local out rc
+  make_case missinghead
+  printf 'done [at=2]: ready head=%s\n' "$(printf '%040d' 7)" >> "$STATE_REAL/$ID.status"
+  rc=0; out=$(run_collect) || rc=$?
+  [ "$rc" -ne 0 ] || fail "a named head the clone does not hold must be refused"
+  assert_contains "$out" "could not fetch head" "the missing-head refusal lacked its reason"
+  assert_nothing_collected "a head missing from the clone"
+  pass "fm-agy-clone collect: refuses a named head the clone does not hold"
+}
+
+test_collect_refuses_a_non_fast_forward() {
+  local out rc diverged
+  make_case nonff
+  git -C "$PROJ" checkout -q -b "fm/$ID"
+  git -C "$PROJ" commit -q --allow-empty -m "diverged"
+  diverged=$(git -C "$PROJ" rev-parse HEAD)
+  git -C "$PROJ" checkout -q main
+  rc=0; out=$(run_collect) || rc=$?
+  [ "$rc" -ne 0 ] || fail "a head that does not fast-forward the branch must be refused"
+  assert_contains "$out" "does not fast-forward" "the non-fast-forward refusal lacked its reason"
+  [ "$(project_branch)" = "$diverged" ] || fail "a refused collection rewrote the task branch"
+  assert_no_grep 'agy_collected=' "$STATE_REAL/$ID.meta" "a refused collection recorded a head"
+  [ -d "$CLONE/.git" ] || fail "a refused collection removed the clone"
+  pass "fm-agy-clone collect: never rewrites a task branch it cannot fast-forward"
+}
+
+test_collect_refuses_a_checked_out_branch() {
+  local out rc
+  make_case checkedout
+  git -C "$PROJ" worktree add -q -b "fm/$ID" "$CASE/wt" main
+  rc=0; out=$(run_collect) || rc=$?
+  [ "$rc" -ne 0 ] || fail "a branch checked out in a project worktree must not be moved"
+  assert_contains "$out" "is checked out in a worktree" "the checked-out refusal lacked its reason"
+  [ "$(project_branch)" = "$(git -C "$PROJ" rev-parse main)" ] || fail "a refused collection moved a checked-out branch"
+  [ -d "$CLONE/.git" ] || fail "a refused collection removed the clone"
+  pass "fm-agy-clone collect: never moves a branch a worktree has checked out"
+}
+
+test_collect_runs_nothing_planted_in_the_clone() {
+  local out rc marker hook
+  make_case planted
+  marker="$CASE/planted-ran"
+  for hook in pre-upload-pack post-checkout reference-transaction fsmonitor-watchman; do
+    printf '#!/bin/sh\necho %s >> %s\n' "$hook" "$marker" > "$CLONE/.git/hooks/$hook"
+    chmod +x "$CLONE/.git/hooks/$hook"
+  done
+  git -C "$CLONE" config core.fsmonitor "echo fsmonitor >> $marker; true"
+  git -C "$CLONE" config uploadpack.packObjectsHook "sh -c 'echo packhook >> $marker; exec \"\$@\"' --"
+  git -C "$CLONE" config core.sshCommand "sh -c 'echo ssh >> $marker'"
+  git -C "$CLONE" config protocol.allow always
+  # Positive control: ordinary Git inside the clone runs the planted program.
+  git -C "$CLONE" status --short >/dev/null 2>&1 || true
+  [ -s "$marker" ] || fail "positive control: the planted fsmonitor did not run, so the plant proves nothing"
+  rm -f "$marker"
+  out=$(run_collect); rc=$?
+  expect_code 0 "$rc" "collection from a clone with planted programs should still succeed: $out"
+  [ ! -e "$marker" ] || fail "collection ran a program planted in the clone: $(cat "$marker")"
+  [ "$(project_branch)" = "$HEAD_SHA" ] || fail "collection from a planted clone did not land the head"
+  pass "fm-agy-clone collect: runs no program planted in the clone's config or hooks"
+}
+
+test_collect_refuses_a_task_that_is_not_an_agy_clone() {
+  local out rc
+  make_case notclone
+  sed -i '/^workspace=/d' "$STATE_REAL/$ID.meta"
+  rc=0; out=$(run_collect) || rc=$?
+  [ "$rc" -ne 0 ] || fail "a task whose work is not in an agy clone must be refused"
+  assert_contains "$out" "does not live in a private agy clone" "the not-a-clone refusal lacked its reason"
+  make_case symclone
+  mv "$CLONE" "$CASE/elsewhere"
+  ln -s "$CASE/elsewhere" "$CLONE"
+  rc=0; out=$(run_collect) || rc=$?
+  [ "$rc" -ne 0 ] || fail "a symlinked clone slot must be refused"
+  assert_contains "$out" "missing or not a real repository directory" "the symlinked-clone refusal lacked its reason"
+  [ -z "$(project_branch)" ] || fail "a symlinked clone was collected"
+  pass "fm-agy-clone collect: refuses tasks and clone paths that are not this task's real clone"
+}
+
+# Teardown -------------------------------------------------------------------
+
+make_teardown_fakes() {
+  local fb="$CASE/fakebin" tool
+  for tool in treehouse tmux gh-axi gh no-mistakes; do
+    printf '#!/usr/bin/env bash\nexit 0\n' > "$fb/$tool"
+    chmod +x "$fb/$tool"
+  done
+  # Teardown must never run Git inside the clone; this wrapper records any
+  # attempt before handing the call to the real git.
+  cat > "$fb/git" <<SH
+#!/usr/bin/env bash
+case " \$* " in *" $CLONE "*|*" $CLONE/"*) printf '%s\n' "\$*" >> "$CASE/git-in-clone" ;; esac
+exec "$(command -v git)" "\$@"
+SH
+  chmod +x "$fb/git"
+}
+
+run_teardown() {
+  FM_ROOT_OVERRIDE="$ROOT" FM_HOME="$HOME_DIR" \
+    FM_STATE_OVERRIDE="$HOME_DIR/state" FM_DATA_OVERRIDE="$HOME_DIR/data" \
+    FM_CONFIG_OVERRIDE="$HOME_DIR/config" \
+    PATH="$CASE/fakebin:$PATH" \
+    "$TEARDOWN" "$ID" "$@" 2>&1
+}
+
+test_teardown_refuses_an_uncollected_clone() {
+  local out rc
+  make_case td-refuse
+  make_teardown_fakes
+  rc=0; out=$(run_teardown) || rc=$?
+  [ "$rc" -ne 0 ] || fail "teardown must refuse an agy clone whose head was not collected"
+  assert_contains "$out" "have not been collected" "the uncollected-clone refusal lacked its reason"
+  assert_contains "$out" "fm-agy-clone.sh collect $ID" "the refusal did not name collection"
+  [ -d "$CLONE/.git" ] || fail "a refused teardown removed the clone"
+  [ ! -e "$CASE/git-in-clone" ] || fail "teardown ran Git inside the agy clone: $(cat "$CASE/git-in-clone")"
+  pass "fm-teardown: refuses an agy clone that collection did not record, without running Git in it"
+}
+
+test_teardown_removes_a_collected_clone() {
+  local out rc
+  make_case td-collected
+  make_teardown_fakes
+  printf 'agy_collected=%s\n' "$HEAD_SHA" >> "$STATE_REAL/$ID.meta"
+  out=$(run_teardown); rc=$?
+  expect_code 0 "$rc" "teardown of a collected agy clone should succeed: $out"
+  [ ! -e "$CLONE" ] || fail "teardown left a collected agy clone behind"
+  [ ! -e "$STATE_REAL/$ID.agy-settings.json" ] || fail "teardown left the agy settings file behind"
+  [ ! -e "$CASE/git-in-clone" ] || fail "teardown ran Git inside the agy clone: $(cat "$CASE/git-in-clone")"
+  pass "fm-teardown: removes an agy clone once collection recorded its head"
+}
+
+test_teardown_refuses_a_record_naming_another_path() {
+  local out rc
+  make_case td-wrongpath
+  make_teardown_fakes
+  sed -i "s|^worktree=.*|worktree=$PROJ|" "$STATE_REAL/$ID.meta"
+  rc=0; out=$(run_teardown --force) || rc=$?
+  [ "$rc" -ne 0 ] || fail "teardown must refuse an agy record that names another path, even with --force"
+  assert_contains "$out" "not its own clone path" "the wrong-path refusal lacked its reason"
+  [ -d "$PROJ/.git" ] || fail "a refused teardown removed the path the record named"
+  pass "fm-teardown: never removes a path an agy record names unless it is the task's own clone"
+}
+
+# Done-line verdict -----------------------------------------------------------
+
+test_agy_done_line_is_never_delivery() {
+  local reason rc line
+  make_case dod
+  line=$(tail -1 "$STATE_REAL/$ID.status")
+  rc=0
+  reason=$(bash -c '. "$1/bin/fm-dod-lib.sh"; fm_dod_accept_ship_done ship no-mistakes "$2" "$3" "$4" "$5" "$6" "$7"' _ \
+    "$ROOT" "$CLONE" "$PROJ" "$line" "$STATE_REAL" "$ID" "$STATE_REAL/$ID.meta") || rc=$?
+  [ "$rc" -ne 0 ] || fail "an agy done line must never be accepted as delivery"
+  assert_contains "$reason" "collect it with bin/fm-agy-clone.sh collect $ID" "the uncollected verdict did not name collection"
+  printf 'agy_collected=%s\n' "$HEAD_SHA" >> "$STATE_REAL/$ID.meta"
+  rc=0
+  reason=$(bash -c '. "$1/bin/fm-dod-lib.sh"; fm_dod_accept_ship_done ship no-mistakes "$2" "$3" "$4" "$5" "$6" "$7"' _ \
+    "$ROOT" "$CLONE" "$PROJ" "$line" "$STATE_REAL" "$ID" "$STATE_REAL/$ID.meta") || rc=$?
+  [ "$rc" -ne 0 ] || fail "a collected agy done line is still not delivery"
+  assert_contains "$reason" "relaunch the task on a trusted runtime" "the collected verdict did not name the relaunch"
+  pass "fm-dod-lib: an agy done line names collection, then the trusted relaunch, and is never delivery"
+}
+
+# Review and promotion -------------------------------------------------------
+
+test_review_diff_and_promote_never_read_an_agy_clone() {
+  local out rc
+  make_case review
+  rc=0; out=$(FM_HOME="$HOME_DIR" "$ROOT/bin/fm-review-diff.sh" "$ID" 2>&1) || rc=$?
+  [ "$rc" -ne 0 ] || fail "a review diff of an agy clone must be refused"
+  assert_contains "$out" "never inspected with Git" "the review refusal lacked its reason"
+  assert_contains "$out" "review branch fm/$ID in the project" "the review refusal did not name the collected branch"
+  sed -i 's/^kind=ship$/kind=scout/' "$STATE_REAL/$ID.meta"
+  rc=0; out=$(FM_HOME="$HOME_DIR" "$ROOT/bin/fm-promote.sh" "$ID" --mode direct-PR --yolo off 2>&1) || rc=$?
+  [ "$rc" -ne 0 ] || fail "promoting an agy scout in place must be refused"
+  assert_contains "$out" "cannot become a ship in place" "the promote refusal lacked its reason"
+  [ -d "$CLONE/.git" ] || fail "a refused promotion removed the clone"
+  grep -qx 'kind=scout' "$STATE_REAL/$ID.meta" || fail "a refused promotion changed the task record"
+  pass "fm-review-diff and fm-promote: refuse to read or convert an agy clone in place"
+}
+
+test_collect_copies_the_named_head_records_it_and_removes_the_clone
+test_collect_fast_forwards_an_existing_branch
+test_collect_refuses_a_head_the_done_line_does_not_name
+test_collect_refuses_a_head_missing_from_the_clone
+test_collect_refuses_a_non_fast_forward
+test_collect_refuses_a_checked_out_branch
+test_collect_runs_nothing_planted_in_the_clone
+test_collect_refuses_a_task_that_is_not_an_agy_clone
+test_teardown_refuses_an_uncollected_clone
+test_teardown_removes_a_collected_clone
+test_teardown_refuses_a_record_naming_another_path
+test_agy_done_line_is_never_delivery
+test_review_diff_and_promote_never_read_an_agy_clone

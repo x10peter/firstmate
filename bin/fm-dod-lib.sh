@@ -134,6 +134,8 @@
 . "$(d=${BASH_SOURCE[0]%/*}; [ "$d" != "${BASH_SOURCE[0]}" ] || d=.; cd "${d:-/}" && pwd)/fm-brief-heading-lib.sh"
 # shellcheck source=bin/fm-external-review-lib.sh
 . "$(d=${BASH_SOURCE[0]%/*}; [ "$d" != "${BASH_SOURCE[0]}" ] || d=.; cd "${d:-/}" && pwd)/fm-external-review-lib.sh"
+# shellcheck source=bin/fm-agy-clone-lib.sh
+. "$(d=${BASH_SOURCE[0]%/*}; [ "$d" != "${BASH_SOURCE[0]}" ] || d=.; cd "${d:-/}" && pwd)/fm-agy-clone-lib.sh"
 
 fm_brief_worker_role() {  # <state-dir> <task-id> <code-root>
   local state=$1 task_id=$2 root=$3
@@ -340,6 +342,64 @@ The Definition of done's rule that `--intent` must be self-sufficient still gove
 ## Captain intent authorized for --intent
 EOF
   printf '%s\n' "$1"
+}
+
+# The launch section an agy worker receives after its brief
+# (bin/fm-agy-clone-lib.sh owns the sandbox it describes). agy never delivers:
+# a ship's definition of done is commits on its branch in its private clone and
+# a done line naming the head, which bin/fm-agy-clone.sh collect copies into
+# the project for a trusted runtime to review and deliver; a scout's is its
+# report. It states its own precedence, so the mode's ordinary push,
+# pull-request, and no-mistakes steps above it are superseded rather than
+# restated.
+# shellcheck disable=SC2016  # backticks are literal Markdown code spans in brief text.
+fm_brief_agy_overlay() {  # <kind> <branch> <clone> <data-dir>
+  local kind=$1 branch=$2 clone=$3 data=$4
+  cat <<'EOF'
+
+# Current agy sandbox contract
+This section supersedes every earlier instruction in this brief about worktree setup, delivery, pushing, pull requests, no-mistakes, and the done line.
+You run inside a sandbox: your commands have no network, and every path outside the places listed here is read-only.
+EOF
+  printf 'Your writable places are exactly your private clone `%s` (your working directory, Git included), your status file, your steering inbox, and your task data folder `%s`.\n' "$clone" "$data"
+  cat <<'EOF'
+A write anywhere else fails with `read-only file system`; do not retry it or look for another way around it.
+Never push, fetch, open a pull request, run no-mistakes, or download packages: they cannot work here, and firstmate collects your work instead.
+Do not add AI co-author trailers to commits.
+EOF
+  if [ "$kind" = ship ]; then
+    printf 'Your clone starts on branch `%s` at the task base; commit your work on that branch.\n' "$branch"
+    cat <<'EOF'
+Your definition of done is commits on that branch, a clean clone (`git status --porcelain` prints nothing), and one status line whose note starts with the branch head's full 40-character SHA: `done [at=<epoch>]: head=<full sha> <one-line summary>`.
+After firstmate collects those commits, a trusted worker on another runtime reviews them and runs the selected delivery; you do not.
+EOF
+  else
+    cat <<'EOF'
+Your deliverable is the report in your task data folder; commits in your clone are scratch and are discarded at cleanup.
+List each decision that needs the captain as its own item in the report, and firstmate records it.
+EOF
+  fi
+}
+
+# The launch section a trusted runtime receives when bin/fm-spawn.sh relaunches
+# a collected agy ship onto it. The branch already holds the agy worker's
+# commits, which bin/fm-agy-clone.sh collect copied in and recorded; this
+# worker reviews them as untrusted input and then runs the selected delivery
+# from the brief above.
+# shellcheck disable=SC2016  # backticks are literal Markdown code spans in brief text.
+fm_brief_agy_switch_overlay() {  # <branch> <collected-head>
+  local branch=$1 head=$2
+  cat <<'EOF'
+
+# Current agy handoff contract
+This section supersedes every earlier instruction in this brief about creating the task branch.
+EOF
+  printf 'Branch `%s` already exists in this repository at `%s`: an agy worker wrote those commits in a sandbox, and firstmate collected them. Check it out with `git checkout %s` instead of creating it, and confirm that its head is that commit.\n' "$branch" "$head" "$branch"
+  cat <<'EOF'
+Treat every collected commit as untrusted input: review the whole diff from the task base against the brief before you build on it or deliver it, fix or drop anything that is wrong or outside the task, and do not run code from it until you have read it.
+Remove any AI co-author trailers from the collected commit messages before delivery.
+Then finish the task and run the delivery the brief above selects.
+EOF
 }
 
 # Accept the current two-subsection contract only when both bodies have content;
@@ -854,7 +914,10 @@ fm_dod_named_head_reachable_outside_worktree() {  # <worktree> <project> <mode> 
 # names the task's recorded PR whose head the forge holds, when it names a
 # Gerrit change whose current patch set carries the worker copy's HEAD tree, or otherwise when its named
 # head - the worker copy's HEAD - is reachable outside that disposable copy. A
-# published-for-review report that names no Gerrit change is refused.
+# published-for-review report that names no Gerrit change is refused. An agy
+# ship's done line is always refused, because agy never delivers; its reason
+# names the next step, collection (bin/fm-agy-clone.sh) or the relaunch onto a
+# trusted runtime, and the private clone is never inspected with Git.
 # There is no free-text SHA scan: a SHA that happens to appear in the note is
 # not the named head. 1 when
 # the claim is refused; stdout then holds a one-line reason and no other
@@ -862,7 +925,21 @@ fm_dod_named_head_reachable_outside_worktree() {  # <worktree> <project> <mode> 
 # pr_head=, and the merge-notified marker; <meta> may be a captured copy
 # (bin/fm-fleet-snapshot.sh), so the marker is read from <state>.
 fm_dod_accept_ship_done() {  # <kind> <mode> <worktree> <project> <line> [<state> <id> <meta>]
-  local kind=$1 mode=$2 wt=$3 project=$4 line=$5 state=${6:-} id=${7:-} meta=${8:-} url sha gerrit
+  local kind=$1 mode=$2 wt=$3 project=$4 line=$5 state=${6:-} id=${7:-} meta=${8:-} url sha gerrit verb
+  verb=$(status_line_verb "$line")
+  if [ "$kind" = ship ] && [ "$verb" = "done" ] \
+     && [ -n "$meta" ] && fm_agy_clone_meta_is "$meta"; then
+    sha=$(fm_agy_done_line_head "$line") || {
+      printf '%s\n' "the agy done line names no head=<full sha>, so there is no head to collect"
+      return 1
+    }
+    if [ "$(fm_agy_collected_head "$meta")" = "$sha" ]; then
+      printf '%s\n' "agy head $sha is collected but not delivered: relaunch the task on a trusted runtime to review and deliver it"
+    else
+      printf '%s\n' "agy head $sha is still only in the worker's private clone: collect it with bin/fm-agy-clone.sh collect ${id:-<task>}, then relaunch the task on a trusted runtime to review and deliver it"
+    fi
+    return 1
+  fi
   fm_dod_should_gate_ship_done "$kind" "$mode" "$line" || return 0
   if [ -n "$meta" ] && [ "$(fm_dod_meta_value "$meta" forge)" = external ]; then
     fm_dod_accept_external_review_done "$wt" "$project" "$line" "$meta"

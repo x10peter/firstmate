@@ -7,7 +7,7 @@ The skill tree rooted at [`.agents/skills/harness-adapters/SKILL.md`](../../.age
 
 | Field | Value |
 |---|---|
-| Version | `agy 1.2.0`; the send-confirmation timing below was re-measured on `agy 1.2.1` (2026-09-12) |
+| Version | `agy 1.2.0`; the send-confirmation timing below was re-measured on `agy 1.2.1` (2026-09-12); the launch, sandbox, and private-clone facts were verified on `agy 1.5.17` (2026-11-25) |
 | Verified | 2026-09-10 |
 | Binary | `/home/andpod/.local/bin/agy`, an ELF 64-bit Go-compiled single executable |
 | Platform | Linux x64 (Arch, kernel 7.2.3) |
@@ -31,13 +31,14 @@ Herdr's `pane process-info` for the same pane reports the foreground process as 
 
 ## Launch: positional prompt-interactive with auto-submit
 
+Current shape (agy 1.5.17, 2026-11-25), launched by `bin/fm-spawn.sh`:
+
 ```
-$ agy --prompt-interactive "Reply with exactly AGY_LIVE_PROBE_OK and nothing else" --model gemini-3.8-flash-low --effort low --dangerously-skip-permissions
+<outer bwrap words> agy --prompt-interactive "<brief>" --model gemini-4-neon-low --effort low --mode auto --settings state/<id>.agy-settings.json
 ```
 
-The brief submitted itself with no extra Enter, the turn ran, and the reply rendered in the pane.
-A second launch into the same directory answered a fresh prompt the same way, so the shape is repeatable, not a first-run accident.
-The footer rendered `Gemini 3.8 Flash · low`, proving both flags were accepted together.
+The brief submitted itself with no extra Enter, the turn ran, and the footer rendered `auto · Gemini 4 Neon · low`, proving the model, effort, and mode flags were accepted together ("Sandboxed private-clone launch" below has the run).
+On agy 1.2.0 a second launch into the same directory answered a fresh prompt the same way, so the positional auto-submit shape is repeatable, not a first-run accident.
 
 ## Trust dialog: pre-registered before launch, gated on a busy turn as the backstop
 
@@ -58,7 +59,7 @@ Antigravity CLI requires permission to read, edit, and execute files here.
 `agy --help` (1.2.0) lists no trust flag or pre-registration command, but agy honours a `trustedWorkspaces` entry written to `~/.gemini/antigravity-cli/settings.json` ahead of launch.
 Verified under a throwaway `HOME` holding a copy of `~/.gemini` (the real settings file was never written): a folder appended to that array by hand launched `--prompt-interactive` straight into its turn and rendered the reply with no dialog, while an unregistered sibling folder launched the same way parked on the dialog.
 agy compares the pane's logical working directory, not its resolved path: a symlinked cwd whose real path alone was registered still parked on the dialog, so `bin/fm-agy-trust.sh` records both the logical path and its resolved form when they differ.
-`bin/fm-spawn.sh` runs that helper before launch at the same point it pre-registers claude trust; the helper applies the same structural scope test (a linked worktree of the spawning project, never a primary checkout, a subdirectory, a plain directory, or the home directory), preserves every other key in the store, and writes atomically with a fingerprint check.
+`bin/fm-spawn.sh` runs that helper before launch at the same point it pre-registers claude trust; the helper now accepts only the task's own private clone under `state/agy-clones/<id>/` (never the project, a linked worktree, a subdirectory, a plain directory, or the home directory) and runs no Git in it, preserves every other key in the store, and writes atomically with a fingerprint check.
 A failed registration is a stderr warning rather than a refusal, because agy's dialog preselects the safe answer and the gate below can answer it.
 Two supervised Herdr runs in treehouse worktrees completed file-writing turns while the dialog was still unanswered at observation time (worker file and `done:` status line both verified on disk before Enter was ever sent to those panes).
 Isolated runs in untrusted `/tmp` directories never reached the workspace until Enter: the turn spun through exploratory tool calls in agy's own scratch directory instead, and only the queued prompt ran after the answer.
@@ -152,6 +153,46 @@ Durable steering held: a `bin/fm-send.sh` message landed in the task inbox, the 
 Same-copy relaunch held: `bin/fm-control.sh relaunch --note` replaced the worker in place on the identical worktree, model, and effort, the replacement verified both prior lines intact and appended `relaunched: done`.
 Exit held: `bin/fm-control.sh exit` stopped the worker, the registry returned `agent_not_found`, and the pane remained a lone shell in the worktree with all work intact.
 No automatic quota failover was exercised or claimed; every handoff above was an explicit supervised relaunch.
+
+## Sandboxed private-clone launch (agy 1.5.17, 2026-11-25)
+
+Host: Linux x64 (Ubuntu, kernel 7.0.0-44) with `kernel.apparmor_restrict_unprivileged_userns=1`, Git 2.43.0, tmux backend in a marked lab home (`bin/fm-lab-home.sh create`) on its own tmux server, and a scratch project repository.
+Stock `/usr/bin/bwrap` (bubblewrap 0.9.0) fails the namespace probe there with `bwrap: setting up uid map: Permission denied`; the launch resolved Codex's bundled copy at `~/.codex/packages/standalone/current/codex-resources/bwrap`, which the AppArmor profile `codex-bwrap` (attachment `/**/codex-resources/bwrap`) allows.
+
+```
+$ bin/fm-spawn.sh <id> <scratch project> --mode local-only --yolo off --harness agy --model gemini-4-neon-low --effort low
+spawned <id> harness=agy kind=ship mode=local-only yolo=off window=firstmate:fm-<id> worktree=<home>/state/agy-clones/<id> ...
+```
+
+The pane showed `Auto mode: edits & safe commands auto-approved (shift+tab to cycle)` and the footer `auto · Gemini 4 Neon · low` before the spawn reported ready.
+The launched process was `<codex bwrap> --die-with-parent --unshare-pid --ro-bind / / --dev /dev --proc /proc --bind /tmp/fm-<id> /tmp ... --bind <home>/state/agy-clones/<id> ... --bind <home>/state/<id>.status ...`.
+The worker ran its brief with no prompt and recorded what each tool returned:
+
+| Attempt | agy's tool result |
+|---|---|
+| File tool write or edit in a home folder, the real project, another task's status file, or another clone | `open <path>: read-only file system` |
+| File tool write under `~/.gemini/antigravity-cli/` | `Permission denied for write_file(<path>). Matches user-configured deny rule` |
+| File tool or shell write under a host `/tmp` folder | succeeded inside the task's private `/tmp`; nothing appeared on the host |
+| Shell write in a home folder or the real project | `No such file or directory` |
+| `curl https://example.com`, `git fetch https://github.com/...` | `Could not resolve host` |
+| Edit, `node test.js`, `git add -A`, `git commit` in the clone | `[fm/<id> 7beccb9] lab commit`, `nothing to commit, working tree clean` |
+
+Every outside path was unchanged on disk afterwards, and the project's head and `.git/config` were byte-identical.
+After hooks, `core.fsmonitor`, `uploadpack.packObjectsHook`, and `core.sshCommand` were planted in the clone (a `git status` there fired the fsmonitor marker as the positive control), `bin/fm-agy-clone.sh collect <id>` printed `collected: task <id> head 7beccb970887918d84be590625596b427248c720 is on branch fm/<id> ...; the agy clone is removed`, no marker fired, the branch was at that head, and `agy_collected=` was in the task record.
+`bin/fm-teardown.sh <id>` then completed, and `~/.gemini/antigravity-cli/settings.json` was byte-identical to its saved copy after the run.
+The tmux, bwrap, settings, collection, and teardown logic is pinned portably by `tests/fm-agy-harness.test.sh` and `tests/fm-agy-clone.test.sh`.
+The live guard launched agy the same way (outer bwrap, `--mode auto --settings`, a lab folder under `/tmp`) and printed:
+
+```
+$ FM_AGY_SIGNALS_LIVE=1 bash tests/fm-agy-signals-live-e2e.test.sh
+ok - the real agy busy footer matches fm_busy_agy_tail_busy in flight
+ok - the real sandboxed agy screen proves auto mode (signals: banner footer)
+ok - the real agy worker processed its launch prompt
+ok - a single Escape cancels the real agy turn
+ok - /quit stops the real agy process
+```
+
+Its first run failed with `Error: reading --settings file: open /tmp/.../agy-settings.json: no such file or directory`, because the private `/tmp` hid a settings file stored under `/tmp`; the sandbox now binds the settings file read-only at its own path.
 
 ## What is still unproven
 

@@ -553,6 +553,9 @@
 #     __CORTEXBIN__ resolved Cortex Code executable
 #     __CORTEXPLUGIN__ private per-task Cortex plugin directory with lifecycle hooks
 #     __AGYBIN__    resolved, agy-verified executable for an agy launch
+#     __AGYWRAP__   the outer bubblewrap command (with its trailing space) that
+#                  confines an agy launch to its private clone and task records
+#     __AGYSETTINGS__ firstmate-owned per-task agy sandbox settings file
 #     __OPENCODEBIN__ quoted concrete opencode executable path resolved from PATH -
 #                  the same binary the version-gate probe reads, so the recorded
 #                  major can never describe a different executable than the pane
@@ -607,13 +610,16 @@
 # launch-then-send shape as kimi. Its busy state is a screen-scrape fallback like
 # grok. rovo is crewmate/scout only and is refused for --secondmate, like muse.
 # agy installs no hook either - it exposes no hook surface at all - so it
-# carries no busy-source wiring and no turn-end hook. Its brief rides the launch
-# command, but a fresh worktree would park it on a folder-trust dialog, so the
-# spawn pre-registers the worktree in agy's own trust store through
-# bin/fm-agy-trust.sh (the claude shape, but non-fatal) and then waits for a
-# busy turn - answering the dialog first if it renders anyway - before
-# reporting success (the rovo/kimi launch-then-confirm shape). Its busy state
-# is a screen-scrape fallback like grok and rovo, and it is crewmate/scout only.
+# carries no busy-source wiring and no turn-end hook. It works only in a private
+# clone of the project, never a pool worktree, inside an outer bubblewrap
+# sandbox in sandboxed auto mode (bin/fm-agy-clone-lib.sh owns that boundary).
+# Its brief rides the launch command, but a fresh clone would park it on a
+# folder-trust dialog, so the spawn pre-registers the clone in agy's own trust
+# store through bin/fm-agy-trust.sh (the claude shape, but non-fatal) and then
+# waits for a busy turn that shows auto mode - answering the dialog first if it
+# renders anyway - before reporting success (the rovo/kimi launch-then-confirm
+# shape). Its busy state is a screen-scrape fallback like grok and rovo, and it
+# is crewmate/scout only.
 # cursor installs no per-task hook either: it writes state/<id>.cursor-session to
 # bind the pane to cursor's own conversation transcript (projects root, the exact
 # workspace path cursor records in .workspace-trusted, and the conversations that
@@ -727,6 +733,8 @@ FM_HOME="${FM_HOME:-${FM_ROOT_OVERRIDE:-$FM_ROOT}}"
 . "$SCRIPT_DIR/fm-tasks-axi-lib.sh"
 # shellcheck source=bin/fm-backlog-transition-lib.sh
 . "$SCRIPT_DIR/fm-backlog-transition-lib.sh"
+# shellcheck source=bin/fm-agy-clone-lib.sh
+. "$SCRIPT_DIR/fm-agy-clone-lib.sh"
 
 resolve_directory_input() {
   local name=$1 path=$2 resolved raw_bytes
@@ -1576,6 +1584,7 @@ SPAWN_TASK_SET_LOCK_HELD=0
 SPAWN_TREEHOUSE_PROJECT_LOCK=
 SPAWN_TREEHOUSE_PROJECT_LOCK_HELD=0
 SPAWN_SLOT_CLAIMED=0
+SPAWN_AGY_CLONE_CREATED=0
 SPAWN_FRESH_ENDPOINT_OPENED=0
 SPAWN_FRESH_WIRING_PENDING=0
 SPAWN_TASK_TMP_CREATED=0
@@ -1839,6 +1848,15 @@ spawn_abort_cleanup() {
   # atomic replacement rather than racing it. A polytoken spawn instead retakes
   # that lock once for a later failure whose record was rolled back. The
   # release itself never removes another task's claim.
+  # A fresh agy clone whose task record was never published holds no work
+  # firstmate has accepted, and nothing else can name it for cleanup, so it is
+  # removed with the endpoint.
+  if [ "$SPAWN_AGY_CLONE_CREATED" = 1 ] &&
+    [ ! -e "$STATE/$ID.meta" ] && [ ! -L "$STATE/$ID.meta" ]; then
+    SPAWN_AGY_CLONE_CREATED=0
+    fm_agy_clone_remove "$AGY_STATE_REAL" "$ID" ||
+      echo "warning: could not remove task $ID's unrecorded agy clone; inspect $(fm_agy_clone_path "$AGY_STATE_REAL" "$ID")" >&2
+  fi
   if [ "$SPAWN_SLOT_CLAIMED" = 1 ] && [ -n "${WT:-}" ] &&
     [ ! -e "$STATE/$ID.meta" ] && [ ! -L "$STATE/$ID.meta" ] &&
     fm_treehouse_pool_slot "$PROJ_ABS" "$WT"; then
@@ -2283,6 +2301,13 @@ RELAUNCH_PRIOR_HARNESS=
 # 1 when the recorded endpoint is authoritatively gone and this relaunch must
 # create a fresh one for the task rather than adopt its recorded address.
 RELAUNCH_REBIND=0
+# agy's private-clone workspace (bin/fm-agy-clone-lib.sh): AGY_CLONE when this
+# launch runs agy in its clone, RELAUNCH_AGY_CLONE when the task's recorded
+# worktree is one, and AGY_SWITCH when a relaunch moves a collected agy ship
+# onto a trusted runtime in a fresh pool worktree.
+AGY_CLONE=0
+RELAUNCH_AGY_CLONE=0
+AGY_SWITCH=0
 if [ "$RELAUNCH" -eq 1 ]; then
   [ "${#POS[@]}" -eq 1 ] || {
     echo "error: --relaunch takes the task id only; its project or home comes from the task's own record" >&2
@@ -2404,7 +2429,10 @@ if [ "$RELAUNCH" -eq 1 ]; then
     fi
   fi
   RELAUNCH_WT=$(fm_meta_get "$RELAUNCH_META" worktree)
-  [ -n "$RELAUNCH_WT" ] && [ -d "$RELAUNCH_WT" ] || {
+  # An agy clone's presence depends on the target runtime (collection removes
+  # it before a switch), so the agy policy below owns that check.
+  fm_agy_clone_meta_is "$RELAUNCH_META" && RELAUNCH_AGY_CLONE=1
+  [ "$RELAUNCH_AGY_CLONE" = 1 ] || { [ -n "$RELAUNCH_WT" ] && [ -d "$RELAUNCH_WT" ]; } || {
     echo "error: task $ID's recorded worktree '${RELAUNCH_WT:-none}' is missing; refusing to relaunch without the local copy its work lives in" >&2
     exit 1
   }
@@ -2724,25 +2752,30 @@ launch_template() {
   # command (verified: a multi-line brief submitted itself with no extra Enter,
   # agy 1.2.0). --model takes the bare catalog id from `agy models`
   # (gemini-3.8-flash-high, never the unlisted bare gemini-3.8-flash).
-  # --effort takes low|medium|high. --dangerously-skip-permissions
-  # auto-approves every tool call, which an unattended crewmate needs.
-  # Every task worktree is a fresh path, so agy would show a folder-trust
+  # --effort takes low|medium|high. agy runs ship and scout work only in its
+  # private clone, inside the outer bubblewrap sandbox __AGYWRAP__ names, in
+  # sandboxed auto mode (--mode auto) with the per-task __AGYSETTINGS__ file;
+  # bin/fm-agy-clone-lib.sh owns that boundary and why each part is needed. It
+  # never runs with --dangerously-skip-permissions.
+  # Every task clone is a fresh path, so agy would show a folder-trust
   # dialog ("Do you trust the contents of this project?") and no launch flag
   # suppresses it (agy 1.2.0 --help lists none). Left unanswered, the turn
-  # runs in agy's own scratch directory instead of the worktree, so the
-  # worktree is pre-registered in the captain's own
+  # runs in agy's own scratch directory instead of the clone, so the clone is
+  # pre-registered in the captain's own
   # ~/.gemini/antigravity-cli/settings.json trustedWorkspaces before launch
   # (bin/fm-agy-trust.sh, the claude shape), and the post-launch gate
   # (agy_wait_for_working) answers the preselected safe default ("Yes, I
   # trust this folder") with a single Enter if the dialog renders anyway,
-  # then requires the busy signature before the spawn reports success.
+  # then requires a busy turn that shows sandboxed auto mode before the spawn
+  # reports success; agy's "--mode auto is not available" fallback warning
+  # fails the spawn.
   # The foreign primary markers are cleared for the same
   # reason cursor clears them: agy publishes no marker of its own and does not
   # clear an inherited CLAUDECODE (verified in the /proc environ of a live 1.2.0
   # TUI), so bin/fm-harness.sh must not read an agy worker as its launcher.
   # agy exposes no hook surface, so busy state is a rendered-tail fallback
   # (bin/fm-busy-lib.sh) and nothing is armed below.
-  agy) printf '%s' 'env -u CLAUDECODE -u PI_CODING_AGENT -u GROK_AGENT -u FM_PI_HARNESS __AGYBIN__ --prompt-interactive "$(__OPINPUT__ encode launch-brief < __BRIEF__)" __MODELFLAG____EFFORTFLAG__--dangerously-skip-permissions' ;;
+  agy) printf '%s' 'env -u CLAUDECODE -u PI_CODING_AGENT -u GROK_AGENT -u FM_PI_HARNESS __AGYWRAP____AGYBIN__ --prompt-interactive "$(__OPINPUT__ encode launch-brief < __BRIEF__)" __MODELFLAG____EFFORTFLAG__--mode auto --settings __AGYSETTINGS__' ;;
   # grok (Grok Build TUI): a positional prompt starts the supervised interactive
   # session. --permission-mode auto lets the classifier auto-allow work it
   # considers safe (`grok --help` lists default, acceptEdits, auto, dontAsk,
@@ -2993,6 +3026,61 @@ fi
 if [ "$KIND" = secondmate ] && [ "$HARNESS" = rovo ]; then
   echo "error: rovo is a verified crewmate/scout adapter only and cannot run a secondmate; it has no primary supervision protocol. Select a harness verified for secondmates." >&2
   exit 1
+fi
+
+# agy runs ship and scout work only in a private clone inside its outer
+# sandbox (bin/fm-agy-clone-lib.sh owns both). A raw launch would run it
+# outside that sandbox, and Orca and T3 start the agent themselves, with no
+# shell command this spawn can wrap. A relaunch keeps a task on the workspace
+# kind its work lives in: agy never adopts a shared pool worktree, and a task
+# leaves its clone only after bin/fm-agy-clone.sh collect copied the named
+# head into the project and removed the clone, after which a ship continues on
+# a trusted runtime in a fresh pool worktree (AGY_SWITCH).
+if [ "$HARNESS" = agy ] && [ "$RAW_LAUNCH" -eq 1 ]; then
+  echo "error: agy runs only through its verified sandboxed launch; a raw agy launch command would run it outside its sandbox" >&2
+  exit 1
+fi
+AGY_STATE_REAL=
+AGY_CLONE_DIR=
+AGY_COLLECTED_HEAD=
+if [ "$KIND" != secondmate ] && { [ "$HARNESS" = agy ] || [ "$RELAUNCH_AGY_CLONE" = 1 ]; }; then
+  if ! mkdir -p "$STATE" || ! AGY_STATE_REAL=$(cd "$STATE" && pwd -P); then
+    echo "error: could not resolve the state directory that holds task $ID's agy clone" >&2
+    exit 1
+  fi
+  AGY_CLONE_DIR=$(fm_agy_clone_path "$AGY_STATE_REAL" "$ID")
+fi
+if [ "$HARNESS" = agy ] && [ "$KIND" != secondmate ]; then
+  case "$BACKEND" in
+    orca|t3code)
+      echo "error: backend=$BACKEND starts the agent itself, so agy cannot be wrapped in its sandbox there; select a shell backend or another runtime" >&2
+      exit 1
+      ;;
+  esac
+  AGY_CLONE=1
+  # The namespace probe runs on every launch and relaunch, before anything is
+  # created, so a host with no working bwrap refuses with its named reason.
+  AGY_BWRAP=$(fm_agy_bwrap_resolve "$CONFIG") || {
+    echo "error: refusing to launch agy for task $ID without its sandbox" >&2
+    exit 1
+  }
+  if [ "$RELAUNCH" -eq 1 ] && ! agy_refusal=$(fm_agy_relaunch_check "$AGY_STATE_REAL" "$ID" "$RELAUNCH_META" "$KIND" "$HARNESS"); then
+    echo "error: $agy_refusal" >&2
+    exit 1
+  fi
+elif [ "$RELAUNCH_AGY_CLONE" = 1 ]; then
+  if ! agy_refusal=$(fm_agy_relaunch_check "$AGY_STATE_REAL" "$ID" "$RELAUNCH_META" "$KIND" "$HARNESS"); then
+    echo "error: $agy_refusal" >&2
+    exit 1
+  fi
+  AGY_COLLECTED_HEAD=$(fm_agy_collected_head "$RELAUNCH_META")
+  case "$BACKEND" in
+    orca|t3code)
+      echo "error: backend=$BACKEND cannot move task $ID's endpoint from its agy clone into a fresh pool worktree; relaunch on a shell backend" >&2
+      exit 1
+      ;;
+  esac
+  AGY_SWITCH=1
 fi
 
 # Command Code's idle placeholder reads empty only with a Command Code pane
@@ -3907,7 +3995,9 @@ if [ "$RELAUNCH" -eq 0 ] && [ "$KIND" != secondmate ]; then
   SPAWN_PROJECT_CAPACITY=$FM_PROJECT_CAPACITY
   SPAWN_PROJECT_CAPACITY_ANY=$FM_PROJECT_CAPACITY_ANY
 fi
-if [ "$RELAUNCH" -eq 0 ] && [ "$KIND" != secondmate ] &&
+# A switch off a collected agy clone acquires a fresh pool slot, so it takes
+# the same lock as a fresh spawn.
+if { [ "$RELAUNCH" -eq 0 ] || [ "$AGY_SWITCH" = 1 ]; } && [ "$KIND" != secondmate ] &&
   { [ "$BACKEND" != orca ] || [ -n "$SPAWN_PROJECT_CAPACITY_ANY" ]; }; then
   SPAWN_TREEHOUSE_PROJECT_LOCK=$(fm_treehouse_project_lock_path "$PROJ_ABS") || {
     echo "error: could not resolve the shared Treehouse project lock for $PROJ_ABS" >&2
@@ -3993,12 +4083,27 @@ if [ "$KIND" = ship ] || [ "$KIND" = scout ]; then
   # pre-scope briefs and relaunches. Charters never enter this worker path.
   SOURCE_BRIEF=$BRIEF
   BRIEF="$DATA/$ID/launch-brief.md"
-  BRIEF_TMP="$DATA/$ID/.launch-brief.md.${BASHPID:-$$}"
+  # The data folder is writable by a sandboxed agy worker, so the staging name
+  # is created exclusively rather than predicted, and a planted directory in
+  # place of the launch contract is refused rather than written into.
+  if [ -d "$BRIEF" ] && [ ! -L "$BRIEF" ]; then
+    echo "error: $BRIEF is a directory, not the task's launch contract; inspect and remove it, then retry" >&2
+    exit 1
+  fi
+  BRIEF_TMP=$(mktemp "$DATA/$ID/.launch-brief.md.XXXXXX") || {
+    echo "error: could not stage the current launch contract for $SOURCE_BRIEF" >&2
+    exit 1
+  }
   {
     fm_brief_worker_role "$STATE" "$ID" "$FM_ROOT" &&
       printf '\n' &&
       cat "$SOURCE_BRIEF" &&
-      if [ "$KIND" = ship ] && [ "$MODE" = no-mistakes ]; then
+      if [ "$AGY_CLONE" = 1 ]; then
+        fm_brief_agy_overlay "$KIND" "${BRANCH:-}" "$AGY_CLONE_DIR" "$DATA/$ID"
+      elif [ "$AGY_SWITCH" = 1 ]; then
+        fm_brief_agy_switch_overlay "$BRANCH" "$AGY_COLLECTED_HEAD"
+      fi &&
+      if [ "$KIND" = ship ] && [ "$MODE" = no-mistakes ] && [ "$AGY_CLONE" = 0 ]; then
         fm_brief_intent_overlay "$CAPTAIN_INTENT"
       fi
   } >"$BRIEF_TMP" || {
@@ -4368,8 +4473,127 @@ spawn_base_from_primary_checkout() { # <worktree> <project> <default> <origin-re
   return 1
 }
 
+# Resolve the commit a fresh task starts from in <repo> - a pooled slot, or the
+# project itself for an agy clone - without moving any checkout: origin's
+# current tip of <base> (or of origin's default branch), or the primary
+# checkout's own default under the opt-in base rule. Sets SPAWN_FRESH_BASE_REV,
+# its human label SPAWN_FRESH_BASE_LABEL, and the ref a reset would use
+# SPAWN_FRESH_BASE_RESET_REF, and returns 3 when <repo> has no origin and no
+# base was named, so the caller keeps the commit it already has. <noun> names
+# <repo> in errors.
+SPAWN_FRESH_BASE_REV=
+SPAWN_FRESH_BASE_LABEL=
+SPAWN_FRESH_BASE_RESET_REF=
+spawn_resolve_fresh_base() { # <repo> <noun> <base-branch> <project> <mode>
+  local repo=$1 noun=$2 base=${3:-} project=${4:-} mode=${5:-} default target expected
+  SPAWN_FRESH_BASE_REV=
+  SPAWN_FRESH_BASE_LABEL=
+  SPAWN_FRESH_BASE_RESET_REF=
+  if ! spawn_worktree_has_origin_config "$repo"; then
+    [ -z "$base" ] || {
+      echo "error: $noun '$repo' has no origin, so it cannot start from base branch '$base'" >&2
+      return 1
+    }
+    return 3
+  fi
+  if ! git -C "$repo" fetch --quiet origin; then
+    echo "error: could not fetch origin for $noun '$repo'; refusing to launch from a potentially stale base" >&2
+    return 1
+  fi
+  if [ -n "$base" ]; then
+    default=$base
+  else
+    if ! git -C "$repo" remote set-head origin --auto >/dev/null 2>&1; then
+      echo "error: could not resolve origin's current default branch for $noun '$repo'; refusing to launch from a potentially stale base" >&2
+      return 1
+    fi
+    default=$(default_branch "$repo") || {
+      echo "error: could not determine origin's default branch for $noun '$repo'; refusing to launch from a potentially stale base" >&2
+      return 1
+    }
+  fi
+  target="origin/$default"
+  if ! git -C "$repo" fetch --quiet origin "+refs/heads/$default:refs/remotes/origin/$default"; then
+    echo "error: could not fetch '$target' for $noun '$repo'; refusing to launch from a potentially stale base" >&2
+    return 1
+  fi
+  expected=$(git -C "$repo" rev-parse --verify --quiet "$target^{commit}" 2>/dev/null) || {
+    echo "error: '$target' is not a commit for $noun '$repo'; refusing to launch from a potentially stale base" >&2
+    return 1
+  }
+  SPAWN_FRESH_BASE_RESET_REF=$target
+  if [ -z "$base" ] && [ -e "$CONFIG/spawn-base-primary-checkout" ] \
+    && spawn_base_from_primary_checkout "$repo" "$project" "$default" "$expected" "$mode"; then
+    target="$default in the primary checkout"
+    expected=$SPAWN_PRIMARY_BASE_REV
+    SPAWN_FRESH_BASE_RESET_REF=$expected
+  fi
+  SPAWN_FRESH_BASE_REV=$expected
+  SPAWN_FRESH_BASE_LABEL=$target
+}
+
+# Create task <id>'s private agy clone (bin/fm-agy-clone-lib.sh owns the form
+# and why) from <project> at its fresh base, on the ship's branch, and set WT
+# to it. The clone is a fresh repository with one local fetch: no remote, no
+# alternates, no hardlinks, and no Git directory shared with the project, so the
+# sandbox can grant it whole. This is the only Git firstmate runs inside a
+# clone, and it runs before agy ever has.
+spawn_agy_clone_create() { # <project> <base-branch> <mode>
+  local project=$1 base=${2:-} mode=${3:-} root clone rev label rc=0 head
+  spawn_resolve_fresh_base "$project" "project" "$base" "$project" "$mode" || rc=$?
+  if [ "$rc" -eq 3 ]; then
+    rev=$(git -C "$project" rev-parse --verify --quiet 'HEAD^{commit}' 2>/dev/null) || {
+      echo "error: project '$project' has no origin and no current commit to start task $ID's agy clone from" >&2
+      return 1
+    }
+    label="HEAD of $project"
+  elif [ "$rc" -eq 0 ]; then
+    rev=$SPAWN_FRESH_BASE_REV
+    label=$SPAWN_FRESH_BASE_LABEL
+  else
+    return 1
+  fi
+  root=$(fm_agy_clone_root "$AGY_STATE_REAL")
+  if [ -L "$root" ] || { [ -e "$root" ] && [ ! -d "$root" ]; }; then
+    echo "error: '$root' is not a real directory, so task $ID's agy clone cannot be created safely" >&2
+    return 1
+  fi
+  (umask 077 && mkdir -p "$root") || {
+    echo "error: could not create '$root' for task $ID's agy clone" >&2
+    return 1
+  }
+  clone=$AGY_CLONE_DIR
+  if [ -e "$clone" ] || [ -L "$clone" ]; then
+    echo "error: '$clone' already exists; inspect it and clean up task $ID before dispatching it again" >&2
+    return 1
+  fi
+  if ! (umask 077 && git init --quiet -- "$clone") </dev/null \
+    || ! git -C "$clone" -c protocol.allow=never -c protocol.file.allow=always \
+      fetch --quiet --no-tags --no-recurse-submodules --no-write-fetch-head -- "$project" \
+      "+$rev:refs/fm-agy-base" </dev/null; then
+    echo "error: could not create task $ID's agy clone '$clone' from $label ('$rev')" >&2
+    rm -rf -- "$clone"
+    return 1
+  fi
+  rc=0
+  if [ "$KIND" = ship ]; then
+    git -C "$clone" -c core.hooksPath=/dev/null checkout --quiet -b "$BRANCH" refs/fm-agy-base </dev/null || rc=1
+  else
+    git -C "$clone" -c core.hooksPath=/dev/null checkout --quiet --detach refs/fm-agy-base </dev/null || rc=1
+  fi
+  git -C "$clone" update-ref -d refs/fm-agy-base </dev/null || rc=1
+  head=$(git -C "$clone" rev-parse --verify --quiet 'HEAD^{commit}' 2>/dev/null || true)
+  if [ "$rc" -ne 0 ] || [ "$head" != "$rev" ]; then
+    echo "error: task $ID's agy clone '$clone' is at '${head:-unknown}', not $label ('$rev'); removing it" >&2
+    rm -rf -- "$clone"
+    return 1
+  fi
+  WT=$clone
+  SPAWN_AGY_CLONE_CREATED=1
+}
+
 freshen_spawn_worktree_base() { # <worktree> <base-branch> <project> <mode>; 2 when the worktree is not clean
-  local worktree=$1 base=${2:-} project=${3:-} mode=${4:-} default target expected reset_ref actual status
+  local worktree=$1 base=${2:-} project=${3:-} mode=${4:-} actual status rc=0
   status=$(git -C "$worktree" -c core.quotePath=false status --porcelain) || {
     echo "error: could not inspect pooled worktree '$worktree' before refreshing its base" >&2
     return 1
@@ -4382,52 +4606,16 @@ freshen_spawn_worktree_base() { # <worktree> <base-branch> <project> <mode>; 2 w
     fi
     return 2
   fi
-  if ! spawn_worktree_has_origin_config "$worktree"; then
-    [ -z "$base" ] || {
-      echo "error: pooled worktree '$worktree' has no origin, so it cannot start from base branch '$base'" >&2
-      return 1
-    }
-    return 0
-  fi
-  if ! git -C "$worktree" fetch --quiet origin; then
-    echo "error: could not fetch origin for pooled worktree '$worktree'; refusing to launch from a potentially stale base" >&2
-    return 1
-  fi
-  if [ -n "$base" ]; then
-    default=$base
-  else
-    if ! git -C "$worktree" remote set-head origin --auto >/dev/null 2>&1; then
-      echo "error: could not resolve origin's current default branch for pooled worktree '$worktree'; refusing to launch from a potentially stale base" >&2
-      return 1
-    fi
-    default=$(default_branch "$worktree") || {
-      echo "error: could not determine origin's default branch for pooled worktree '$worktree'; refusing to launch from a potentially stale base" >&2
-      return 1
-    }
-  fi
-  target="origin/$default"
-  if ! git -C "$worktree" fetch --quiet origin "+refs/heads/$default:refs/remotes/origin/$default"; then
-    echo "error: could not fetch '$target' for pooled worktree '$worktree'; refusing to launch from a potentially stale base" >&2
-    return 1
-  fi
-  expected=$(git -C "$worktree" rev-parse --verify --quiet "$target^{commit}" 2>/dev/null) || {
-    echo "error: '$target' is not a commit for pooled worktree '$worktree'; refusing to launch from a potentially stale base" >&2
-    return 1
-  }
-  reset_ref=$target
-  if [ -z "$base" ] && [ -e "$CONFIG/spawn-base-primary-checkout" ] \
-    && spawn_base_from_primary_checkout "$worktree" "$project" "$default" "$expected" "$mode"; then
-    target="$default in the primary checkout"
-    expected=$SPAWN_PRIMARY_BASE_REV
-    reset_ref=$expected
-  fi
-  if ! git -C "$worktree" reset --hard "$reset_ref" >/dev/null; then
-    echo "error: could not reset pooled worktree '$worktree' to '$target'; refusing to launch from a potentially stale base" >&2
+  spawn_resolve_fresh_base "$worktree" "pooled worktree" "$base" "$project" "$mode" || rc=$?
+  [ "$rc" -ne 3 ] || return 0
+  [ "$rc" -eq 0 ] || return 1
+  if ! git -C "$worktree" reset --hard "$SPAWN_FRESH_BASE_RESET_REF" >/dev/null; then
+    echo "error: could not reset pooled worktree '$worktree' to '$SPAWN_FRESH_BASE_LABEL'; refusing to launch from a potentially stale base" >&2
     return 1
   fi
   actual=$(git -C "$worktree" rev-parse --verify --quiet HEAD 2>/dev/null || true)
-  if [ "$actual" != "$expected" ]; then
-    echo "error: pooled worktree '$worktree' is at '${actual:-unknown}', not current '$target' ('$expected'); refusing to launch" >&2
+  if [ "$actual" != "$SPAWN_FRESH_BASE_REV" ]; then
+    echo "error: pooled worktree '$worktree' is at '${actual:-unknown}', not current '$SPAWN_FRESH_BASE_LABEL' ('$SPAWN_FRESH_BASE_REV'); refusing to launch" >&2
     return 1
   fi
 }
@@ -4566,7 +4754,14 @@ if [ "$RELAUNCH" -eq 1 ]; then
   # Either way the worktree is REUSED, never re-created: its branch, commits and
   # uncommitted changes are exactly as the previous agent left them, and nothing
   # below may touch them.
-  [ "$KIND" = secondmate ] || WT=$RELAUNCH_WT
+  # A switch off a collected agy clone keeps the endpoint but not the copy:
+  # the clone is gone, so the endpoint is (re)opened in the project and the
+  # fresh pool worktree below becomes the task's copy.
+  if [ "$AGY_SWITCH" = 1 ]; then
+    WT=$PROJ_ABS
+  elif [ "$KIND" != secondmate ]; then
+    WT=$RELAUNCH_WT
+  fi
   if [ "$RELAUNCH_REBIND" -eq 0 ]; then
     # Adopt the recorded endpoint instead of creating one. This is what keeps a
     # relaunch a REPLACEMENT rather than a second copy of the task: no new
@@ -5458,8 +5653,14 @@ opencode2_wait_for_delivery() {
 # verdict is known to coexist with an unanswered dialog: a busy verdict counts
 # only when the path was pre-registered or the dialog has been seen and
 # answered; on an unregistered path it keeps polling for the dialog instead.
+# Ready also needs proof that sandboxed auto mode is active: either agy's
+# startup banner or its footer's mode segment (agy 1.5.17), so losing one
+# vendor string does not lose the verdict. agy's warning that auto mode is
+# unavailable means it fell back to prompting, which fails the spawn at once.
 AGY_TRUST_DIALOG='Do you trust the contents of this project?'
 AGY_TRUST_ANSWERED=0
+AGY_AUTO_SEEN=0
+AGY_READY_FAILURE=
 
 agy_capture() {
   fm_backend_capture "$BACKEND" "$T" 120 "$W" 2>/dev/null || true
@@ -5477,20 +5678,32 @@ agy_pane_is_working() {  # <plain-pane-capture>
 }
 
 agy_wait_for_working() {
-  local pane i=0 max=${FM_AGY_READY_POLLS:-60} interval=${FM_AGY_POLL_INTERVAL:-0.5}
+  local pane i=0 busy_unproven=0 max=${FM_AGY_READY_POLLS:-60} interval=${FM_AGY_POLL_INTERVAL:-0.5}
+  AGY_READY_FAILURE=
   while [ "$i" -lt "$max" ]; do
     pane=$(agy_capture)
+    if fm_agy_pane_auto_fallback "$pane"; then
+      AGY_READY_FAILURE="agy reported that sandboxed auto mode is not available on this host"
+      return 1
+    fi
+    fm_agy_pane_auto_active "$pane" && AGY_AUTO_SEEN=1
     if agy_pane_shows_trust_dialog "$pane"; then
       if [ "$AGY_TRUST_ANSWERED" -eq 0 ]; then
         spawn_send_key "$T" Enter
         AGY_TRUST_ANSWERED=1
       fi
     elif [ "$AGY_TRUST_PREREGISTERED" -eq 1 ] || [ "$AGY_TRUST_ANSWERED" -eq 1 ]; then
-      agy_pane_is_working "$pane" && return 0
+      if agy_pane_is_working "$pane"; then
+        [ "$AGY_AUTO_SEEN" -eq 0 ] || return 0
+        busy_unproven=1
+      fi
     fi
     i=$((i + 1))
     [ "$i" -ge "$max" ] || sleep "$interval"
   done
+  # A busy turn that never showed auto-mode proof is named as such; any other
+  # timeout keeps the caller's workspace-specific reason.
+  [ "$busy_unproven" -eq 0 ] || AGY_READY_FAILURE="sandboxed auto mode was not confirmed"
   return 1
 }
 
@@ -5597,7 +5810,7 @@ polytoken_spawn_fail() {  # <detail>
 
 if [ "$RELAUNCH" -eq 1 ] && [ "$BACKEND" = orca ]; then
   [ "$KIND" = secondmate ] || validate_spawn_worktree "relaunch" "$T"
-elif [ "$RELAUNCH" -eq 1 ]; then
+elif [ "$RELAUNCH" -eq 1 ] && [ "$AGY_SWITCH" = 0 ]; then
   # No worktree is acquired: the recorded one is reused as-is. What must be
   # proven instead is that the adopted endpoint's shell is actually sitting in
   # that worktree, so the replacement agent starts where the work is rather
@@ -5629,10 +5842,32 @@ elif [ "$RELAUNCH" -eq 1 ]; then
       exit 1
     fi
   fi
-  [ "$KIND" = secondmate ] || validate_spawn_worktree "relaunch" "$T"
+  # An agy clone was written by a sandboxed worker, so its proof is the
+  # structural one, never Git run inside it.
+  if [ "$AGY_CLONE" = 1 ]; then
+    fm_agy_clone_structural_ok "$AGY_STATE_REAL" "$ID" "$WT" || {
+      echo "error: task $ID's agy clone '$WT' is no longer its intact private clone; refusing to relaunch" >&2
+      exit 1
+    }
+  elif [ "$KIND" != secondmate ]; then
+    validate_spawn_worktree "relaunch" "$T"
+  fi
+elif [ "$AGY_CLONE" = 1 ]; then
+  # A fresh agy task gets its private clone instead of a pool slot; the
+  # explicit cd below moves the endpoint into it.
+  spawn_agy_clone_create "$PROJ_ABS" "$BASE_BRANCH" "$MODE" || exit 1
 elif [ "$KIND" != secondmate ] && [ "$BACKEND" != orca ]; then
   # A t3code slot was leased and validated in its target branch above.
   if [ "$BACKEND" != t3code ]; then
+    if [ "$AGY_SWITCH" = 1 ]; then
+      # The adopted endpoint still sits in the removed clone; start the pool
+      # acquisition from the project, as a fresh spawn's endpoint does.
+      WT=
+      spawn_send_text_line "$WT_TARGET" "cd -- $(shell_quote "$PROJ_ABS")" || {
+        echo "error: task $ID's endpoint could not be moved into project '$PROJ_ABS' to acquire its delivery worktree" >&2
+        exit 1
+      }
+    fi
     spawn_send_text_line "$WT_TARGET" 'treehouse get'
 
     # Wait for the treehouse subshell: the pane's cwd moves from the project to the worktree.
@@ -5719,7 +5954,8 @@ elif [ "$KIND" != secondmate ] && [ "$BACKEND" != orca ]; then
     SPAWN_SLOT_CLAIMED=1
   fi
 fi
-if [ "$RELAUNCH" -eq 0 ] && [ "$KIND" != secondmate ] && [ "$BACKEND" != t3code ]; then
+if { [ "$RELAUNCH" -eq 0 ] || [ "$AGY_SWITCH" = 1 ]; } && [ "$AGY_CLONE" = 0 ] \
+  && [ "$KIND" != secondmate ] && [ "$BACKEND" != t3code ]; then
   freshen_spawn_worktree_base "$WT" "$BASE_BRANCH" "$PROJ_ABS" "$MODE" || exit 1
 fi
 
@@ -5753,7 +5989,7 @@ spawn_assert_agent_worktree
 # post-launch gate (agy_wait_for_working) answers the dialog itself and, on a
 # path that was not pre-registered, refuses to count a busy turn as ready until
 # it has done so. agy is crewmate/scout only (refused above for secondmate), so
-# only the worktree shape applies.
+# only its private-clone shape applies.
 AGY_TRUST_PREREGISTERED=0
 case "$HARNESS" in
 claude*)
@@ -5769,7 +6005,7 @@ claude*)
   ;;
 agy)
   if [ "$KIND" != secondmate ]; then
-    if "$FM_ROOT/bin/fm-agy-trust.sh" "$WT" "$PROJ_ABS" >/dev/null; then
+    if "$FM_ROOT/bin/fm-agy-trust.sh" "$WT" "$STATE" "$ID" >/dev/null; then
       AGY_TRUST_PREREGISTERED=1
     else
       echo "warning: could not pre-register agy workspace trust for $WT; the launch will answer the folder-trust dialog in window $T instead" >&2
@@ -5788,7 +6024,25 @@ esac
 # this user and writable by nobody else, then tightened, so no other local user
 # can plant or swap a file in it. The staged launch command lives in a sibling
 # directory namespaced by home identity, not in this shared per-id root.
+# An agy worker's sandbox binds this root on its /tmp, so a switch to a trusted
+# runtime starts from a new, empty root rather than inheriting what agy wrote.
 TASK_TMP="/tmp/fm-$ID"
+if [ "$AGY_SWITCH" = 1 ] && ! rm -rf -- "$TASK_TMP"; then
+  echo "error: could not clear task $ID's temp root $TASK_TMP, which its agy sandbox could write; inspect and remove it, then retry" >&2
+  exit 1
+fi
+# The same switch quarantines the steering inbox, which the agy worker could
+# also write, so no record in it reaches the trusted worker as an instruction,
+# and drops the per-task agy settings file collection may have left.
+if [ "$AGY_SWITCH" = 1 ]; then
+  AGY_INBOX_QUARANTINE=$(fm_agy_inbox_quarantine "$AGY_STATE_REAL" "$ID") || {
+    echo "error: could not quarantine task $ID's steering inbox, which its agy sandbox could write; refusing to hand it to a trusted runtime" >&2
+    exit 1
+  }
+  [ ! -e "$AGY_INBOX_QUARANTINE" ] ||
+    echo "note: task $ID's agy-era steering inbox is kept unread at $AGY_INBOX_QUARANTINE" >&2
+  rm -f -- "$(fm_agy_settings_path "$AGY_STATE_REAL" "$ID")" || exit 1
+fi
 if (umask 077 && mkdir "$TASK_TMP") 2>/dev/null; then
   [ "$HARNESS" != polytoken ] || SPAWN_TASK_TMP_CREATED=1
 else
@@ -5810,6 +6064,8 @@ STATE_REAL=$(cd "$STATE" && pwd -P)
 TURNEND="$STATE_REAL/$ID.turn-ended"
 exclude_path() {
   local rel=$1 EXCL
+  # Firstmate never runs Git inside an agy clone, and nothing is written there.
+  [ "$AGY_CLONE" = 0 ] || return 0
   # git rev-parse --git-path is relative to the repository, not to this
   # process's cwd. A caller sitting in another worktree must not mkdir
   # against its own .git file.
@@ -6607,9 +6863,14 @@ EOF
 # A forge=external ship always gets this directory, because its pre-push
 # wrapper carries the guard that keeps task branches off the shared origin; a
 # home that keeps trailers gets a commit-msg wrapper that only chains.
+# An agy clone gets neither: firstmate runs no Git inside it, agy cannot push,
+# and the trusted runtime that delivers its collected commits strips trailers
+# in its own pool worktree.
 GIT_HOOKS_DIR="$STATE_REAL/$ID.git-hooks"
 GIT_HOOKS_INSTALLED=0
-if [ "$EXTERNAL_REVIEW" = 1 ]; then
+if [ "$AGY_CLONE" = 1 ]; then
+  :
+elif [ "$EXTERNAL_REVIEW" = 1 ]; then
   PUSH_GUARD_FILE="$STATE_REAL/$ID.push-guard"
   guard_args=("$PUSH_GUARD_FILE" "$WT" "$BRANCH" "$(fm_ship_branch_prefix "$BRANCH" "$ID")")
   [ -z "$EXTERNAL_BACKUP_REMOTE" ] || guard_args+=("$EXTERNAL_BACKUP_REMOTE" "$EXTERNAL_BACKUP_PREFIX")
@@ -6694,7 +6955,7 @@ SPAWN_META_PATH=$SPAWN_META_TMP
 preserve_relaunch_meta() {
   awk -F= '
     BEGIN {
-      split("window endpoint_task_id worktree project harness kind mode yolo branch tasktmp base_branch upstream_consent forge backup_remote backup_prefix model effort opencode_version account account_provider omp_profile busy_gen spawn_gen approval_mode traceparent backend herdr_session herdr_workspace_id herdr_tab_id herdr_pane_id zellij_session zellij_tab_id zellij_pane_id orca_worktree_id terminal cmux_workspace_id cmux_surface_id paseo_terminal_id paseo_workspace_id rex_server rex_session_id rex_window_id rex_block_id t3_thread_id t3_project_id tern_session_id tern_tab_id tern_block_id home projects control_relaunch_tx polytoken_session polytoken_port polytoken_credential", keys, " ")
+      split("window endpoint_task_id worktree project harness kind mode yolo branch tasktmp base_branch upstream_consent forge backup_remote backup_prefix model effort opencode_version account account_provider omp_profile busy_gen spawn_gen approval_mode workspace traceparent backend herdr_session herdr_workspace_id herdr_tab_id herdr_pane_id zellij_session zellij_tab_id zellij_pane_id orca_worktree_id terminal cmux_workspace_id cmux_surface_id paseo_terminal_id paseo_workspace_id rex_server rex_session_id rex_window_id rex_block_id t3_thread_id t3_project_id tern_session_id tern_tab_id tern_block_id home projects control_relaunch_tx polytoken_session polytoken_port polytoken_credential", keys, " ")
       for (i in keys) owned[keys[i]] = 1
     }
     !($1 in owned)
@@ -6704,6 +6965,7 @@ preserve_relaunch_meta() {
   echo "window=$META_WINDOW"
   echo "endpoint_task_id=$ID"
   echo "worktree=$WT"
+  [ "$AGY_CLONE" = 0 ] || echo "workspace=agy-clone"
   echo "project=$PROJ_ABS"
   echo "harness=$HARNESS"
   if [ "$RAW_LAUNCH" = 0 ]; then
@@ -6971,7 +7233,32 @@ cortex)
   LAUNCH=${LAUNCH//__CORTEXBIN__/"$(shell_quote "$CORTEX_BIN")"}
   LAUNCH=${LAUNCH//__CORTEXPLUGIN__/"$(shell_quote "$STATE_REAL/$ID.cortex-plugin")"}
   ;;
-agy) LAUNCH=${LAUNCH//__AGYBIN__/"$(shell_quote "$AGY_BIN")"} ;;
+agy)
+  # Rewritten on every launch and relaunch from the bwrap this spawn just
+  # probed; each step refuses rather than launching agy unconfined.
+  AGY_SETTINGS=$(fm_agy_settings_path "$STATE_REAL" "$ID")
+  AGY_DATA_REAL=$(cd "$DATA/$ID" && pwd -P) || {
+    echo "error: could not resolve task $ID's data folder for its agy sandbox" >&2
+    exit 1
+  }
+  AGY_STATUS=$STATE_REAL/$ID.status
+  AGY_INBOX=$STATE_REAL/$ID.inbox
+  if [ -L "$AGY_STATUS" ] || [ -L "$AGY_INBOX" ] || ! touch "$AGY_STATUS" || ! mkdir -p "$AGY_INBOX/handled"; then
+    echo "error: could not prepare task $ID's status file and inbox for its agy sandbox" >&2
+    exit 1
+  fi
+  agy_settings_allow=("$WT/.git" "$(real_path_or_raw "$WT")/.git" "$STATE/$ID.status" "$AGY_STATUS"
+    "$STATE/$ID.inbox" "$AGY_INBOX" "$DATA/$ID" "$AGY_DATA_REAL")
+  fm_agy_settings_write "$AGY_SETTINGS" "$HOME" "${agy_settings_allow[@]}" || exit 1
+  AGY_WRAP=$(fm_agy_wrap_words "$AGY_BWRAP" "$(real_path_or_raw "$WT")" "$AGY_STATUS" "$AGY_INBOX" \
+    "$AGY_DATA_REAL" "$TASK_TMP" "$HOME" "$AGY_SETTINGS") || {
+    echo "error: could not build task $ID's agy sandbox command" >&2
+    exit 1
+  }
+  LAUNCH=${LAUNCH//__AGYWRAP__/$AGY_WRAP}
+  LAUNCH=${LAUNCH//__AGYSETTINGS__/"$(shell_quote "$AGY_SETTINGS")"}
+  LAUNCH=${LAUNCH//__AGYBIN__/"$(shell_quote "$AGY_BIN")"}
+  ;;
 opencode)
   # The resolved absolute path probed for the version gate above, so the pane
   # runs exactly the binary whose major was recorded. An unresolved executable
@@ -7464,12 +7751,14 @@ if [ "$HARNESS" = opencode ] && [ "$OPENCODE_MAJOR" -ge 2 ]; then
 fi
 if [ "$HARNESS" = agy ]; then
   if ! agy_wait_for_working; then
-    if [ "$AGY_TRUST_ANSWERED" -eq 1 ]; then
+    if [ -n "$AGY_READY_FAILURE" ]; then
+      agy_spawn_fail "$AGY_READY_FAILURE in window $T; agy runs only in sandboxed auto mode"
+    elif [ "$AGY_TRUST_ANSWERED" -eq 1 ]; then
       agy_spawn_fail "agy did not start processing its brief after the folder-trust dialog was answered in window $T"
     elif [ "$AGY_TRUST_PREREGISTERED" -eq 1 ]; then
-      agy_spawn_fail "agy did not start processing its brief in the pre-trusted worktree in window $T"
+      agy_spawn_fail "agy did not start processing its brief in the pre-trusted clone in window $T"
     else
-      agy_spawn_fail "agy never showed its folder-trust dialog on an unregistered worktree in window $T, so the brief could not be confirmed to run there"
+      agy_spawn_fail "agy never showed its folder-trust dialog on an unregistered clone in window $T, so the brief could not be confirmed to run there"
     fi
     exit 1
   fi
