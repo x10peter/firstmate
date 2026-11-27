@@ -136,14 +136,26 @@ Herdr tracks agy natively (`antigravity-cli` integration, detected as `agent=agy
 The tmux adapter classifies the anchored process name `agy` as `agent` through the shared name vocabulary in `bin/fm-agent-process-lib.sh`, the muse/omp precedent for short bare-word names.
 agy stays out of the session-lock name vocabulary in `bin/fm-session-lock-lib.sh`, where the other crewmate-only adapters are also absent.
 
-## Composer: unknown by design
+## Composer: idle frame for exit and relaunch
 
-Byte-level capture of the idle pane shows a bare unstyled `>` between two full-width `─` rules, with an unstyled `? for shortcuts` cell and a dim (`SGR 2`) model cell in the status row below.
-The shared classifier reads that bare `>` as `unknown` under the dead-shell rule, never `empty`.
-Steering still confirms delivery: the Herdr submit core leads with the native `idle`-to-`working` transition, which agy performs, and the delivery footer regex covers the tmux path.
+Byte-level capture on agy 1.2.0 shows a bare unstyled `>` between two full-width `─` rules, with an unstyled `? for shortcuts` cell and a dim (`SGR 2`) model cell in the status row below.
+On agy 1.5.18, the Auto, Plan, and Accept-edits modes draw a mode hint after the `>` in an empty composer.
+Typing the same hint as a draft removes the shortcuts cell from the pinned status row.
+`fm_composer_classify_agy_exit_screen` in `bin/fm-composer-lib.sh` owns the exit and relaunch check.
+The Herdr submit core confirms steering through the native `idle`-to-`working` transition, and the delivery footer regex covers the tmux path.
 agy renders the busy footer late for that confirm loop - about 1.5 s after Enter for a short steer and 4-5 s for a realistic longer brief, measured live on `agy 1.2.1` (2026-09-12) against the shared budget's 3 x 0.4 s - so `bin/fm-send.sh` gives agy typed targets a longer default submit-confirm budget (20 retries, about 8 s at the default cadence); an explicit `FM_SEND_RETRIES` still wins and every other harness keeps the shared 3-retry default.
 `tests/fm-send-agy-confirm.test.sh` pins the raised default and `tests/fm-agy-harness.test.sh` pins the Herdr transition path.
-This is the cursor precedent, not a gap to patch in shared code.
+
+Verified on 2026-11-27 against agy 1.5.18 in sandboxed auto mode in tmux 3.4 on Linux with the isolated live guard:
+
+```text
+$ FM_AGY_SIGNALS_LIVE=1 bin/fm-test-run.sh tests/fm-agy-signals-live-e2e.test.sh
+ok - the real sandboxed agy screen proves auto mode (signals: banner footer)
+ok - the idle agy viewport proves an empty composer for exit
+ok - typing the exact agy idle hint does not prove an empty composer
+ok - a single Escape cancels the real agy turn
+ok - fm-control exit stops the real agy process
+```
 
 ## Supervised task: spawn, steer, relaunch, and exit through the new path
 
@@ -203,9 +215,10 @@ No primary or secondmate behavior was built or tested, and none is claimed.
 
 ## Refreshing this record
 
-Run the portable suite and the live guard after any agy upgrade, because the process name, marker set, trust dialog text, and rendered busy/interrupt text are all vendor-controlled surfaces that the spawn gate and the busy fallback match verbatim:
+Run the portable suites and the live guard after any agy upgrade to check the process name, marker set, trust dialog, rendered busy and interrupt behavior, and exit composer:
 
 ```
 bin/fm-test-run.sh tests/fm-agy-harness.test.sh
+bin/fm-test-run.sh tests/fm-composer-lib.test.sh tests/fm-control-relaunch.test.sh
 FM_AGY_SIGNALS_LIVE=1 bin/fm-test-run.sh tests/fm-agy-signals-live-e2e.test.sh
 ```

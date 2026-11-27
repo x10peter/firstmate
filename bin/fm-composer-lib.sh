@@ -131,10 +131,11 @@
 #
 # THE SAFETY RULE for glyphs: a bare shell prompt glyph (`>` `$` `%` `#`) -
 # what a pane shows once its agent has exited to a plain login shell - is a
-# genuine empty agent composer ONLY inside a bordered container. On a bare row
+# genuine empty agent composer ONLY inside a proven container. On a bare row
 # it is a dead-shell prompt and classifies `unknown` (never a safe injection
-# target). A `$` followed immediately by a digit is Pi's cost footer, not this
-# prompt (`FM_COMPOSER_PI_STATUS_RE_DEFAULT`).
+# target). The scoped agy exit check below proves its own container without
+# changing the generic classifier. A `$` followed immediately by a digit is
+# Pi's cost footer, not this prompt (`FM_COMPOSER_PI_STATUS_RE_DEFAULT`).
 # The AGENT glyphs `❯` (claude), `›` (codex), `⟩` (U+27E9, muse),
 # `→` (U+2192, cursor), and `❭` (U+276D, devin) are a genuine empty agent
 # composer either way.
@@ -396,9 +397,8 @@ fm_composer_strip_ghost() {
 # submit could never be acknowledged, because cursor parks its terminal cursor
 # outside its composer and the composer verdict is therefore always `unknown`.
 # agy's `esc to cancel` is part of the union for the same reason: an explicit
-# tmux agy endpoint reaches the submit core with no recorded harness, and its
-# bare `>` composer verdict is `unknown`, so the busy footer is the only
-# turn-started acknowledgement that path can read.
+# tmux agy endpoint reaches the generic submit core with no recorded harness,
+# so the busy footer provides its turn-started acknowledgement.
 FM_DELIVERY_BUSY_REGEX_DEFAULT='esc (to )?interrupt|Working(\.\.\.|…)|Ctrl\+c:cancel|ctrl\+c to stop|esc[[:space:]]+to[[:space:]]+cancel|esc twice to interrupt|^[[:space:]]*❭ Guide Devin while it works$'
 FM_DELIVERY_CLAUDE_BUSY_REGEX_DEFAULT='esc to interrupt|…[[:space:]]+\([0-9]+[smh]'
 # Devin 3000.11.1: the working composer and interrupt hint are independent
@@ -840,6 +840,54 @@ _fm_composer_pi_separator_row() {  # <trimmed-row>
     *────────*) return 0 ;;
   esac
   return 1
+}
+
+# fm_composer_classify_agy_exit_screen: classify the visible viewport of a
+# recorded agy worker for lifecycle control. The final nonblank row must
+# be the pinned idle status, replacing the busy status in the same slot.
+# The equal, solid rules directly above it enclose exactly one input row.
+# agy 1.5.18 renders mode hints there on empty input and removes the
+# shortcuts cell on any draft, including one that exactly matches the hint.
+# Match the hint to the mode cell so a legacy footer can only prove bare input.
+fm_composer_classify_agy_exit_screen() {  # <visible-screen> -> empty|pending|unknown
+  local screen upper input lower footer mode
+  fm_composer_note_blocking_dialog "$1" || true
+  screen=$(printf '%s\n' "$1" | fm_composer_strip_ansi)
+  fm_composer_normalize_trim_var screen
+  if ! {
+    IFS= read -r upper && IFS= read -r input &&
+    IFS= read -r lower && IFS= read -r footer
+  } < <(printf '%s\n' "$screen" | tail -n 4); then
+    printf 'unknown'
+    return 0
+  fi
+  fm_composer_normalize_trim_var upper
+  fm_composer_normalize_trim_var input
+  fm_composer_normalize_trim_var lower
+  fm_composer_normalize_trim_var footer
+  if [ "$upper" != "$lower" ] || ! _fm_composer_pi_separator_row "$lower" \
+     || [[ "$footer" =~ $FM_DELIVERY_AGY_BUSY_REGEX_DEFAULT ]]; then
+    printf 'unknown'
+    return 0
+  fi
+  case "$footer" in
+    '? for shortcuts'|'? for shortcuts  '*) ;;
+    *) printf 'unknown'; return 0 ;;
+  esac
+  case "$input" in
+    '>') printf 'empty'; return 0 ;;
+    '> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)') mode=auto ;;
+    '> Plan mode: research & plan only (shift+tab to cycle)') mode=plan ;;
+    '> Accept-edits mode: file edits auto-approved (shift+tab to cycle)') mode=accept-edits ;;
+    '>'*) printf 'pending'; return 0 ;;
+    *) printf 'unknown'; return 0 ;;
+  esac
+  footer=${footer#'? for shortcuts'}
+  fm_composer_normalize_trim_var footer
+  case "$footer" in
+    "$mode · "*) printf 'empty' ;;
+    *) printf 'pending' ;;
+  esac
 }
 
 # _fm_composer_titled_rule_row: 0 when a trimmed row is a composer rule with a

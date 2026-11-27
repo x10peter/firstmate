@@ -78,8 +78,12 @@ case "${1:-}" in
       printf '%s\n' "$payload" >> "$D/literal"
       case "$payload" in
         /exit|/quit)
-          printf 'zsh' > "$D/command"
-          [ -z "${FM_FAKE_EXIT_TRANSPORT_FAIL_AFTER_STOP:-}" ] || exit 1
+          if [ "$(cat "$D/command")" = agy ]; then
+            : > "$D/agy-quit-typed"
+          else
+            printf 'zsh' > "$D/command"
+            [ -z "${FM_FAKE_EXIT_TRANSPORT_FAIL_AFTER_STOP:-}" ] || exit 1
+          fi
           ;;
         *'encode launch-brief'* | *'Firstmate operational input waiting: read'*)
           cat "$D/becomes" > "$D/command"
@@ -92,6 +96,12 @@ case "${1:-}" in
         'treehouse get')
           # A pool acquisition moves the pane into the slot it leased.
           [ -z "${FM_FAKE_TREEHOUSE_WT:-}" ] || printf '%s' "$FM_FAKE_TREEHOUSE_WT" > "$D/cwd"
+          ;;
+        Enter)
+          if [ -f "$D/agy-quit-typed" ]; then
+            printf 'zsh' > "$D/command"
+            rm -f "$D/agy-quit-typed" "$D/screen"
+          fi
           ;;
         'export GOTMPDIR='*)
           if [ -n "${FM_FAKE_TRACE_PREPARE:-}" ]; then
@@ -121,7 +131,9 @@ case "${1:-}" in
     printf 'fakepane\n'; exit 0 ;;
   capture-pane)
     [ -z "${FM_FAKE_COMPOSER_READ_FAIL:-}" ] || exit 1
-    if [ -s "$D/composer" ]; then
+    if [ -f "$D/screen" ]; then
+      cat "$D/screen"
+    elif [ -s "$D/composer" ]; then
       printf '╭────╮\n│ %s  │\n╰────╯\n' "$(cat "$D/composer")"
     else
       printf '╭────╮\n│    │\n╰────╯\n'
@@ -431,6 +443,49 @@ test_relaunch_refuses_before_exit_when_the_composer_state_is_unproven() {
   assert_no_grep "/exit" "$dir/fake/literal" \
     "the exit command must not be typed when the composer state is not proven empty"
   pass "fm-control relaunch: an unreadable composer fails safe before the exit command is typed"
+}
+
+write_agy_screen() {  # <case-dir> <composer-row> <footer-row>
+  local rule='────────────────────────────────'
+  printf '%s\n' "$rule" "$2" "$rule" "$3" > "$1/fake/screen"
+}
+
+agy_case() {  # <name> <composer-row> <footer-row>
+  local dir
+  dir=$(new_case "$1" agy-control)
+  add_ship_task "$dir" agy-control agy
+  printf 'agy' > "$dir/fake/command"
+  write_agy_screen "$dir" "$2" "$3"
+  printf '%s\n' "$dir"
+}
+
+test_agy_empty_composer_allows_exit() {
+  local dir out rc
+  dir=$(agy_case agy-exit '>' '? for shortcuts         Gemini 3.8 Flash · low')
+  out=$(run_control "$dir" agy-control exit); rc=$?
+  expect_code 0 "$rc" "an idle agy composer should allow exit: $out"
+  grep -Fxq /quit "$dir/fake/literal" || fail "exit must type the agy quit command"
+  grep -Fxq Enter "$dir/fake/keys" || fail "exit must submit the agy quit command"
+  [ "$(cat "$dir/fake/command")" = zsh ] || fail "exit must stop the agy agent"
+
+  pass "fm-control: an idle agy composer allows exit"
+}
+
+test_agy_nonempty_or_busy_composer_refuses_exit() {
+  local dir out rc
+  dir=$(agy_case agy-draft '> keep this draft' '? for shortcuts         Gemini 3.8 Flash · low')
+  out=$(run_control "$dir" agy-control exit); rc=$?
+  expect_code 1 "$rc" "an agy draft should refuse exit: $out"
+  assert_contains "$out" "composer visibly holds pending text" "the refusal should name the draft"
+  [ ! -s "$dir/fake/literal" ] || fail "exit must leave the agy draft untouched"
+
+  dir=$(agy_case agy-busy '>' 'esc to cancel           Gemini 3.8 Flash · low')
+  out=$(run_control "$dir" agy-control relaunch --harness claude --note "agy still running"); rc=$?
+  expect_code 1 "$rc" "an agy turn that stays busy after Escape should refuse relaunch: $out"
+  grep -Fxq Escape "$dir/fake/keys" || fail "relaunch must try interrupting the busy turn"
+  assert_contains "$out" "not proven empty" "the busy screen cannot prove a safe exit"
+  [ ! -s "$dir/fake/literal" ] || fail "relaunch must leave the agy agent running"
+  pass "fm-control: agy drafts and turns that stay busy refuse an exit command"
 }
 
 test_relaunch_from_linked_home_preserves_recorded_worktree() {
@@ -3023,12 +3078,14 @@ test_collected_agy_ship_switches_to_a_trusted_runtime_in_a_pool_worktree() {
   sha=$(git -C "$dir/proj" rev-parse HEAD)
   git -C "$dir/proj" branch fm/ag7 "$sha"
   add_agy_task "$dir" ag7 ship "$sha" absent
+  write_agy_screen "$dir" '>' '? for shortcuts         auto · Gemini 4 Neon · high'
   state=$(cd "$dir/home" && pwd -P)/state
   mkdir -p "$state/ag7.inbox/handled"
   printf 'written inside the sandbox\n' > "$state/ag7.inbox/001.msg"
   printf '{}\n' > "$state/ag7.agy-settings.json"
   out=$(FM_FAKE_TREEHOUSE_WT="$dir/wt" run_control "$dir" ag7 relaunch --harness claude --note "deliver the collected agy work"); rc=$?
   expect_code 0 "$rc" "a collected agy ship should switch to a trusted runtime"$'\n'"$out"
+  grep -Fxq /quit "$dir/fake/literal" || fail "relaunch must stop agy through its quit command"
   [ "$(meta_field "$dir" ag7 harness)" = claude ] || fail "the record should follow the switch"
   [ "$(meta_field "$dir" ag7 worktree)" = "$dir/wt" ] || fail "the switch should record the leased pool worktree"
   assert_no_grep "workspace=agy-clone" "$state/ag7.meta" "the switched task must no longer claim an agy clone"
@@ -3078,6 +3135,8 @@ test_exit_removes_the_dialog_file_before_releasing_the_lock
 test_same_harness_relaunch_keeps_identity_and_reuses_the_endpoint
 test_relaunch_refuses_before_exit_when_the_composer_holds_pending_text
 test_relaunch_refuses_before_exit_when_the_composer_state_is_unproven
+test_agy_empty_composer_allows_exit
+test_agy_nonempty_or_busy_composer_refuses_exit
 test_relaunch_from_linked_home_preserves_recorded_worktree
 test_relaunch_preserves_durable_task_metadata
 test_relaunch_serializes_concurrent_durable_metadata_publication
