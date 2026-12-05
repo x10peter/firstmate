@@ -20,13 +20,13 @@ Verified as a CREWMATE and SCOUT adapter only; `../../../../../bin/fm-spawn.sh` 
 | Marker | None; a live TUI carries no `AGY_*` or `ANTIGRAVITY_*` variable. |
 | Resume | `--continue` and `--conversation` exist but carry no verified pane-resume contract; use deterministic relaunch. |
 | Model | `--model <id>` with the bare catalog id from `agy models` (for example `gemini-3.8-flash-high`); `bin/fm-spawn.sh` refuses a requested id a reachable listing omits. The listing is a remote fetch, so the probe runs stdin-detached under the shared hard bound and an unreachable or hung listing launches unvalidated with a notice. |
-| Effort | `--effort low\|medium\|high`; `xhigh` and `max` stay in task metadata under the record-and-omit contract. |
+| Effort | `--effort low\|medium\|high`; agy 1.5.25's `--help` also lists `xhigh` and `max`, but no launch has verified them yet, so `bin/fm-spawn.sh` still keeps them in task metadata under the record-and-omit contract. |
 | Composer | Exit and relaunch use the agy-specific empty-composer check in `../../../../../bin/fm-composer-lib.sh`. Steering confirms delivery through native agent state or the delivery footer. |
 
 ## Workspace and delivery
 
 An agy ship or scout never works in a pool worktree: it gets a private clone at `state/agy-clones/<id>`, and `../../../../../bin/fm-agy-clone-lib.sh` owns the clone form, the sandbox, and why each part is needed.
-The sandbox leaves the worker writable access only to its clone (Git included), its status file, its steering inbox, and its data folder; the project, other workers' copies, the home folder, and other firstmate records are read-only, and agy's own auto-mode shell has no network.
+The sandbox leaves the worker writable access only to its clone (Git included), its status file, its steering inbox, and its data folder; the project, other workers' copies, the home folder, and other firstmate records are read-only, and agy's own auto-mode shell has no network unless the optional `config/agy-network` lists hosts for it (`../../../../../docs/configuration.md` owns the file).
 Each launch and relaunch resolves and probes bubblewrap afresh and refuses with every candidate named when none passes; `../../../../../bin/fm-agy-clone.sh bwrap` shows the current verdict.
 agy never delivers: its definition of done is commits on its task branch in the clone plus a done line naming `head=<full sha>`, and it never pushes, opens a PR, or runs no-mistakes.
 An agy scout finishes on agy with its report, so its clone holds nothing to collect and it cannot become a ship in place.

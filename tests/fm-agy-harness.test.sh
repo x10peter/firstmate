@@ -701,6 +701,8 @@ test_agy_launch_runs_sandboxed_auto_mode_in_a_private_clone() {
   assert_contains "$launch" "'--chdir' '$CLONE_DIR' '--' '$FAKEBIN_DIR/agy'" "agy launch did not start in its private clone"
   assert_not_contains "$launch" "'--bind' '$PROJ_DIR'" "agy launch made the project checkout writable"
   assert_not_contains "$launch" "unshare-net" "agy launch cut the network agy needs to reach its model"
+  assert_not_contains "$launch" "agy-caches" "agy launch made a package cache without config/agy-network"
+  assert_not_contains "$launch" "BASH_ENV" "agy launch set a shell hook without config/agy-network"
   assert_contains "$launch" "$FAKEBIN_DIR/agy" "agy launch did not pin the resolved absolute binary"
   assert_contains "$launch" "--prompt-interactive" "agy launch did not carry the brief via --prompt-interactive"
   assert_contains "$launch" "--model 'gemini-3.8-flash-low'" "agy launch did not carry the requested model"
@@ -721,8 +723,9 @@ const [home, status, inbox, data] = process.argv.slice(2);
 const need = (list, p) => { if (!list.includes("write_file(" + p + ")")) { console.error("missing " + p); process.exit(1); } };
 need(s.permissions.allow, status); need(s.permissions.allow, inbox); need(s.permissions.allow, data);
 for (const p of [".gemini", ".config/antigravity", ".cache/antigravity"]) need(s.permissions.deny, home + "/" + p);
+if (s.permissions.allow.some((r) => r.startsWith("read_url(") || r.startsWith("read_file("))) { console.error("network or read grant without config/agy-network"); process.exit(1); }
 ' "$settings" "$HOME_DIR" "$HOME_DIR/state/$id.status" "$HOME_DIR/state/$id.inbox" "$HOME_DIR/data/$id" \
-    || fail "agy settings did not carry the task grants and the denies on agy's own folders"
+    || fail "agy settings did not carry exactly the task grants and the denies on agy's own folders"
   meta="$HOME_DIR/state/$id.meta"
   assert_grep 'harness=agy' "$meta" "agy meta did not record its harness"
   assert_grep 'workspace=agy-clone' "$meta" "agy meta did not record its private-clone workspace"
@@ -737,6 +740,70 @@ for (const p of [".gemini", ".config/antigravity", ".cache/antigravity"]) need(s
   assert_not_contains "$(git -C "$PROJ_DIR" worktree list --porcelain)" "$CLONE_DIR" \
     "the agy clone is a linked worktree of the project"
   pass "fm-spawn: agy runs in sandboxed auto mode inside the outer sandbox, in a private clone"
+}
+
+test_agy_network_file_grants_its_hosts_tools_and_a_private_cache() {
+  local id rec out rc launch settings state cache hook
+  id="agy-net-z31-$$"
+  rec=$(make_agy_spawn_case net "$id")
+  read_agy_spawn_record "$rec"
+  printf '%s\n' '# package hosts' 'host Registry.NPMjs.org' '' 'host files.pythonhosted.org  # wheels' \
+    'read /opt/fm-tool/bin/' > "$HOME_DIR/config/agy-network"
+  out=$(run_agy_spawn "$CASE_DIR" "$HOME_DIR" "$PROJ_DIR" "$CLONE_DIR" "$FAKEBIN_DIR" "$id" \
+    --model gemini-3.8-flash-low --effort low)
+  rc=$?
+  expect_code 0 "$rc" "agy spawn with config/agy-network should succeed: $out"
+  launch=$(cat "$CASE_DIR/launch.log")
+  settings="$HOME_DIR/state/$id.agy-settings.json"
+  state=$(cd "$HOME_DIR/state" && pwd -P)
+  cache="$state/agy-caches/$id"
+  hook="$cache.bash-env"
+  [ -d "$cache" ] && [ ! -L "$cache" ] || fail "the agy package cache was not created as a real folder"
+  [ "$(stat -c %a "$cache")" = 700 ] || fail "the agy package cache is readable by other users"
+  assert_contains "$launch" "'--bind' '$cache' '$cache'" "agy launch did not make its package cache writable"
+  assert_contains "$launch" "'--setenv' 'UV_CACHE_DIR' '$cache/uv'" "agy launch did not point uv at the package cache"
+  assert_contains "$launch" "'--setenv' 'BUN_INSTALL_CACHE_DIR' '$cache/bun'" "agy launch did not point bun at the package cache"
+  assert_contains "$launch" "'--setenv' 'NUGET_PACKAGES' '$cache/nuget/packages'" "agy launch did not point NuGet at the package cache"
+  assert_contains "$launch" "'--setenv' 'BASH_ENV' '$hook'" "agy launch did not name the cache's shell hook"
+  assert_not_contains "$launch" "'--bind' '$hook'" "agy launch made the cache's shell hook writable"
+  node -e '
+const s = require(process.argv[1]);
+const [cache, hook] = process.argv.slice(2);
+const want = ["read_url(registry.npmjs.org)", "read_url(files.pythonhosted.org)", "read_file(/opt/fm-tool/bin)",
+  "write_file(" + cache + ")", "read_file(" + hook + ")"];
+for (const r of want) if (!s.permissions.allow.includes(r)) { console.error("missing " + r); process.exit(1); }
+if (s.permissions.allow.some((r) => r.includes("*"))) { console.error("wildcard grant"); process.exit(1); }
+' "$settings" "$cache" "$hook" || fail "agy settings did not carry the listed hosts, the read path, and the cache grants"
+  [ -f "$hook" ] && [ ! -w "$hook" ] || fail "the cache's shell hook is missing or writable"
+  [ "$(unset XDG_RUNTIME_DIR; BASH_ENV="$hook" bash -c 'printf %s "$XDG_RUNTIME_DIR"')" = "$cache/dotnet-runtime" ] \
+    || fail "the shell hook did not name the private runtime folder when XDG_RUNTIME_DIR was unset"
+  [ "$(XDG_RUNTIME_DIR=/kept BASH_ENV="$hook" bash -c 'printf %s "$XDG_RUNTIME_DIR"')" = /kept ] \
+    || fail "the shell hook replaced an XDG_RUNTIME_DIR that was already set"
+  [ -d "$cache/dotnet-runtime" ] && [ "$(stat -c %a "$cache/dotnet-runtime")" = 700 ] \
+    || fail "the private runtime folder is missing or readable by other users"
+  pass "fm-spawn: config/agy-network grants agy's shell sandbox its hosts and tools, with a private cache and hook"
+}
+
+test_agy_invalid_network_file_refuses_before_pane_creation() {
+  local id rec out rc bad
+  id="agy-badnet-z32-$$"
+  rec=$(make_agy_spawn_case badnet "$id")
+  read_agy_spawn_record "$rec"
+  for bad in 'host *' 'host 127.0.0.1' 'read relative/bin' 'read /' 'read /*' 'read /opt/../etc' 'allow-all'; do
+    printf '%s\n' 'host pypi.org' "$bad" > "$HOME_DIR/config/agy-network"
+    rc=0
+    out=$(run_agy_spawn "$CASE_DIR" "$HOME_DIR" "$PROJ_DIR" "$CLONE_DIR" "$FAKEBIN_DIR" "$id" \
+      --model gemini-3.8-flash-low) || rc=$?
+    [ "$rc" -ne 0 ] || fail "config/agy-network line '$bad' must refuse the spawn"
+    assert_contains "$out" "line 2" "the refusal of '$bad' did not name its line"
+    assert_contains "$out" "refusing to launch agy for task $id with an invalid" "the refusal of '$bad' lacked its reason"
+  done
+  [ -s "$CASE_DIR/launch.log" ] && fail "an invalid config/agy-network still produced a launch command" || true
+  assert_not_contains "$(cat "$CASE_DIR/tmux-calls.log")" "new-window" "an invalid config/agy-network still created an endpoint"
+  [ ! -e "$CLONE_DIR" ] || fail "an invalid config/agy-network still created the agy clone"
+  [ ! -e "$HOME_DIR/state/agy-caches" ] || fail "an invalid config/agy-network still created a package cache"
+  [ ! -e "$HOME_DIR/state/$id.meta" ] || fail "an invalid config/agy-network still published a task record"
+  pass "fm-spawn: an invalid config/agy-network refuses with its line named before anything is created"
 }
 
 test_agy_footer_or_banner_alone_proves_auto_mode() {
@@ -1079,6 +1146,8 @@ test_herdr_shell_first_with_live_registry_stays_live
 test_herdr_lone_unregistered_pane_is_agent_free
 test_herdr_malformed_and_failed_reads_stay_unknown
 test_agy_launch_runs_sandboxed_auto_mode_in_a_private_clone
+test_agy_network_file_grants_its_hosts_tools_and_a_private_cache
+test_agy_invalid_network_file_refuses_before_pane_creation
 test_agy_footer_or_banner_alone_proves_auto_mode
 test_agy_auto_mode_fallback_fails_the_spawn
 test_agy_unconfirmed_auto_mode_fails_the_spawn

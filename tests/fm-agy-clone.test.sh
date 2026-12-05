@@ -66,6 +66,19 @@ make_case() {
   touch "$STATE_REAL/.last-watcher-beat"
 }
 
+# make_cache: the task's package cache, as config/agy-network leaves it, with
+# a read-only folder like the ones package tools write, and its hook beside it.
+# Sets CACHE and CACHE_HOOK.
+make_cache() {
+  CACHE="$STATE_REAL/agy-caches/$ID"
+  CACHE_HOOK="$CACHE.bash-env"
+  mkdir -p "$CACHE/uv/archive"
+  printf 'pkg\n' > "$CACHE/uv/archive/file"
+  chmod 555 "$CACHE/uv/archive"
+  printf 'hook\n' > "$CACHE_HOOK"
+  chmod 444 "$CACHE_HOOK"
+}
+
 run_collect() {  # [<sha>]
   FM_HOME="$HOME_DIR" "$COLLECT" collect "$ID" "$@" 2>&1
 }
@@ -84,6 +97,7 @@ assert_nothing_collected() {  # <context>
 test_collect_copies_the_named_head_records_it_and_removes_the_clone() {
   local out rc
   make_case happy
+  make_cache
   out=$(run_collect "$HEAD_SHA"); rc=$?
   expect_code 0 "$rc" "collecting the named head should succeed: $out"
   [ "$(project_branch)" = "$HEAD_SHA" ] || fail "the task branch in the project is not the collected head"
@@ -91,11 +105,13 @@ test_collect_copies_the_named_head_records_it_and_removes_the_clone() {
   assert_grep "agy_collected=$HEAD_SHA" "$STATE_REAL/$ID.meta" "collection did not record the collected head"
   [ ! -e "$CLONE" ] || fail "collection left the agy clone behind"
   [ ! -e "$STATE_REAL/$ID.agy-settings.json" ] || fail "collection left the agy settings file behind"
+  [ ! -e "$CACHE" ] || fail "collection left the agy package cache behind"
+  [ ! -e "$CACHE_HOOK" ] || fail "collection left the agy package cache hook behind"
   [ -z "$(git -C "$PROJ" for-each-ref refs/fm-agy-collect)" ] || fail "collection left its temporary ref behind"
   assert_contains "$out" "fm-control.sh $ID relaunch --harness" "collection did not name the relaunch that continues the task"
   out=$(run_collect); rc=$?
   expect_code 0 "$rc" "a repeat collection should converge: $out"
-  pass "fm-agy-clone collect: copies the named head, records it, removes the clone, and converges on a re-run"
+  pass "fm-agy-clone collect: copies the named head, records it, removes the clone and cache, and converges on a re-run"
 }
 
 test_collect_fast_forwards_an_existing_branch() {
@@ -245,14 +261,17 @@ test_teardown_refuses_an_uncollected_clone() {
 test_teardown_removes_a_collected_clone() {
   local out rc
   make_case td-collected
+  make_cache
   make_teardown_fakes
   printf 'agy_collected=%s\n' "$HEAD_SHA" >> "$STATE_REAL/$ID.meta"
   out=$(run_teardown); rc=$?
   expect_code 0 "$rc" "teardown of a collected agy clone should succeed: $out"
   [ ! -e "$CLONE" ] || fail "teardown left a collected agy clone behind"
   [ ! -e "$STATE_REAL/$ID.agy-settings.json" ] || fail "teardown left the agy settings file behind"
+  [ ! -e "$CACHE" ] || fail "teardown left the agy package cache behind"
+  [ ! -e "$CACHE_HOOK" ] || fail "teardown left the agy package cache hook behind"
   [ ! -e "$CASE/git-in-clone" ] || fail "teardown ran Git inside the agy clone: $(cat "$CASE/git-in-clone")"
-  pass "fm-teardown: removes an agy clone once collection recorded its head"
+  pass "fm-teardown: removes an agy clone and its package cache once collection recorded its head"
 }
 
 test_teardown_refuses_a_record_naming_another_path() {

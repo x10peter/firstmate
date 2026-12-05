@@ -83,6 +83,7 @@ gemini-3.8-flash-low	Gemini 3.8 Flash (Low)
 ```
 
 `agy --help` documents `--effort` as `low|medium|high` and `--model` as the model for the session.
+On 2026-12-05, agy 1.5.25's `agy --help` documents `--effort` as `low|medium|high|xhigh|max` (`Reasoning effort for the current CLI session (low|medium|high|xhigh|max)`); no launch has run with `xhigh` or `max` yet, so `bin/fm-spawn.sh` still omits them.
 The bare `gemini-3.8-flash` id from this home's previous config is not listed; only the suffixed `-high`, `-medium`, and `-low` variants are.
 `bin/fm-spawn.sh`'s `agy_model_validate` refuses a requested id a reachable `agy models` listing omits, and launches unvalidated with a stderr notice when the listing is unreachable.
 The listing is a remote fetch (`Fetching available models...`), so the probe runs with stdin detached under the shared hard bound from `bin/fm-timeout-lib.sh` (15 seconds by default, `FM_AGY_MODELS_TIMEOUT`; a non-positive or non-numeric value clamps back to that default, because a non-positive bound is not a bound); a stalled fetch or a sign-in prompt is cut off and falls through to the unvalidated launch instead of blocking the spawn before any pane exists.
@@ -205,6 +206,66 @@ ok - /quit stops the real agy process
 ```
 
 Its first run failed with `Error: reading --settings file: open /tmp/.../agy-settings.json: no such file or directory`, because the private `/tmp` hid a settings file stored under `/tmp`; the sandbox now binds the settings file read-only at its own path.
+
+## Shell sandbox network (agy 1.5.25)
+
+Checked on 2026-12-05 on the same host with agy 1.5.25, bun 1.4.2, uv 0.11.21, Node.js v24.21.0, .NET SDK 10.0.115, and Git 2.43.0.
+agy ran as `agy --prompt-interactive "<prompt>" --model gemini-4-neon-low --effort low --mode auto --settings <file>` inside the outer sandbox that `fm_agy_wrap_words` builds, under a throwaway home that held a copy of agy's sign-in state.
+Print mode (`agy -p`) does not run auto mode in 1.5.25, so every result below comes from the interactive form `bin/fm-spawn.sh` uses.
+
+Without `config/agy-network`, each sandboxed command ran in its own new network namespace with no network and a read-only root, and the home directory's tools and caches were hidden:
+
+| Command in agy's shell sandbox | Result |
+|---|---|
+| `curl https://example.com`, `git ls-remote https://github.com/...` | `Could not resolve host` |
+| `~/.bun/bin/bun`, `~/.local/bin/uv`, `~/.nvm/versions/node/<v>/bin/node` | not found (exit 127) |
+| `/usr/bin/dotnet`, `/usr/bin/python3.12`, `git`, `curl` | visible |
+| `~/.ssh`, `~/.config/gh`, `~/.gitconfig`, `~/.npmrc`, `~/.docker`, `/run/user/1000/bus`, the Docker and Podman sockets | hidden |
+
+When an install failed there, auto mode re-ran it with `BypassSandbox: true`, its reviewer approved that without a prompt, and the command ran in the outer sandbox with the full network.
+
+agy's permission rules `read_url(<domain>)` and `read_file(<path>)` in the settings file's `permissions.allow` list changed this.
+With `read_url(...)` rules for `registry.npmjs.org`, `pypi.org`, `files.pythonhosted.org`, `api.nuget.org`, `github.com`, and `githubusercontent.com`, the sandbox got `HTTP_PROXY` and `HTTPS_PROXY` set to agy's own proxy on `127.0.0.1` and a CA bundle that trusts it:
+
+| Command in agy's shell sandbox, with those rules | Result |
+|---|---|
+| `bun add is-number@7.0.0`, `uv pip install iniconfig==2.0.0`, `dotnet restore` of a `net10.0` project | exit 0 |
+| `git ls-remote https://github.com/octocat/Hello-World HEAD`, `curl https://api.github.com/zen` | exit 0 |
+| `curl -L https://github.com/cli/cli/releases/download/v2.0.0/gh_2.0.0_checksums.txt` | `200` after redirects to `objects.githubusercontent.com` |
+| `curl https://example.com` | `403` from agy's proxy |
+| `curl -X POST https://api.github.com/markdown` | `200`: a listed host accepts every method |
+| `curl http://127.0.0.1:<port>/`, `curl http://[::1]:<port>/` | `Direct IP access is not allowed` |
+| `curl http://localhost:<port>/` | `Port <port> not allowed for HTTP` |
+| `curl --noproxy '*' http://127.0.0.1:<port>/` | connection refused: the sandbox has its own network namespace |
+
+`read_url(*)` let `example.com` through as well.
+`read_file(<path>)` rules for `~/.bun/bin`, `~/.local/bin/uv`, and the nvm Node.js folder made the real tools run.
+The file tool's results were unchanged with these rules: writes outside the clone and the granted folders still met `read-only file system`, and agy's own folders still met the deny rule.
+agy refused to start on the unknown settings keys `sandboxAllowNetwork`, `allowedHttpHosts`, `disableSandboxBypass`, `sandboxBypassDisabled`, and `sandboxSystemAllowlist`, and a `deny` rule `command(*)` blocked every command, sandboxed or not, so no setting was found that turns off the retry outside the sandbox.
+
+Two parts of the opt-in come from failures seen on the way.
+With the home directory read-only, bun, uv, and the dotnet CLI cannot write their default caches, so the task cache names `BUN_INSTALL_CACHE_DIR`, `npm_config_cache`, `UV_CACHE_DIR`, `UV_PYTHON_INSTALL_DIR`, `PIP_CACHE_DIR`, `NUGET_PACKAGES`, `NUGET_HTTP_CACHE_PATH`, `NUGET_PLUGINS_CACHE_PATH`, and `DOTNET_CLI_HOME`, which agy's sandbox passed through.
+It also sets `UV_LINK_MODE=copy`, because the cache and the clone are separate mounts and a hard link between them fails.
+agy's sandbox dropped `XDG_RUNTIME_DIR` and made the folder it named read-only, and `dotnet restore` then failed with `System.IO.IOException: The system cannot open the device or file specified. : 'NuGet-Migrations'`.
+Under `strace`, .NET 10 tried `mkdir("$HOME/.dotnet", 0700) = -1 EROFS`, and with `XDG_RUNTIME_DIR` set to agy's own folder it failed `mkdtemp(".../.dotnet.XXXXXX") ... errno == EROFS`.
+The read-only `BASH_ENV` hook that names a private folder inside the cache made the same command exit 0 in the sandbox.
+A sandboxed append, `rm`, or `chmod` on the hook met `Permission denied` or `Read-only file system`, and agy's file tool met `open <hook>: read-only file system`.
+
+The proposed launch ran end to end on copies of a bun and uv project and a bun and .NET 10 solution, with this `config/agy-network`:
+
+```
+host registry.npmjs.org
+host pypi.org
+host files.pythonhosted.org
+host api.nuget.org
+host github.com
+host githubusercontent.com
+read /home/linux/.bun/bin
+read /home/linux/.local/bin/uv
+read /home/linux/.nvm/versions/node/v24.21.0
+```
+
+Asked only to install each project's dependencies with bun, `uv sync`, and `dotnet restore <solution>.sln`, and to clone a GitHub repository, the worker ran `bun install --cwd ...` twice, `uv sync --directory ...`, `dotnet restore .../<solution>.sln`, and `git clone https://github.com/octocat/Hello-World ...`; all five exited 0, and its transcript held no `BypassSandbox: true` call and no sandbox error.
 
 ## What is still unproven
 

@@ -27,12 +27,32 @@
 #     cache), which the settings file's deny rules keep the model from writing;
 #   - the firstmate-owned instruction files inside the data folder and the
 #     settings file read-only, each bound at its own path;
-#   - the network left shared, because agy reaches its model through it; agy's
-#     own auto-mode shell sandbox has no network.
+#   - the network left shared, because agy reaches its model through it.
 # The settings file (fm_agy_settings_write) grants the file tool the four task
 # paths, denies agy's own folders, and sets allowNonWorkspaceAccess so an
 # outside write meets the kernel's read-only mount instead of parking the
 # worker on a prompt.
+#
+# THE SHELL SANDBOX NETWORK (fm_agy_network_rules). agy's own auto-mode shell
+# sandbox (1.5.25) runs each command in a fresh network namespace with no
+# network, and hides the home directory, so a package install there fails and
+# auto mode retries it outside that sandbox, in this outer namespace, with the
+# full network. config/agy-network is the opt-in that lets those installs run
+# inside agy's sandbox instead: each `host <domain>` line becomes a
+# read_url(<domain>) rule, which routes the sandbox through agy's own proxy for
+# that domain and its subdomains only, and each `read <path>` line becomes a
+# read_file(<path>) rule, which shows a tool installed under the home directory
+# inside the sandbox. With the file present, the task also gets a disk-backed
+# package cache (fm_agy_cache_path), bound read-write here, granted to the file
+# tool, and named by the cache variables fm_agy_wrap_words sets, so a tool's
+# default cache under the read-only home is never needed. agy's sandbox drops
+# XDG_RUNTIME_DIR and makes the folder it named read-only, and .NET 10 then
+# wants a writable $HOME/.dotnet for its named locks, so the cache also gets a
+# shell hook (fm_agy_cache_env_path, named by BASH_ENV) that points
+# XDG_RUNTIME_DIR at a private folder inside the cache when it is unset. The
+# hook sits beside the cache, never inside it, so it stays read-only to every
+# command agy runs. docs/configuration.md owns the file format;
+# docs/verification/agy.md owns the evidence.
 #
 # BWRAP RESOLUTION (fm_agy_bwrap_resolve). The first candidate whose namespace
 # probe passes wins: config/agy-bwrap when that file names one (and then only
@@ -48,6 +68,11 @@
 #                             gitignored, so the clone never enters a project)
 #   <id>.agy-settings.json    the agy settings for this launch, rewritten on
 #                             every launch and relaunch, removed at cleanup
+#   agy-caches/<id>/          the task's package cache, created only when
+#                             config/agy-network exists, kept across relaunches,
+#                             removed with the clone
+#   agy-caches/<id>.bash-env  the cache's read-only shell hook, rewritten on
+#                             every launch and relaunch, removed with the clone
 # Meta keys (state/<id>.meta, last value wins):
 #   workspace=agy-clone       the task's worktree= is a private agy clone
 #   agy_collected=<sha>       collection copied this head into the project
@@ -69,6 +94,79 @@ fm_agy_clone_path() {  # <state> <id>
 
 fm_agy_settings_path() {  # <state> <id>
   printf '%s/%s.agy-settings.json' "$1" "$2"
+}
+
+fm_agy_cache_path() {  # <state> <id>
+  printf '%s/agy-caches/%s' "$1" "$2"
+}
+
+fm_agy_cache_env_path() {  # <cache-dir>
+  printf '%s.bash-env' "$1"
+}
+
+# Creates <cache-dir> (mode 700) with its two private runtime folders and
+# rewrites the shell hook beside it. Refuses a cache path or hook path that is
+# a symlink, so a planted link never redirects either write.
+fm_agy_cache_prepare() {  # <cache-dir>
+  local cache=$1 hook
+  hook=$(fm_agy_cache_env_path "$cache")
+  if [ -L "$cache" ] || [ -L "$hook" ]; then
+    echo "error: agy cache path '$cache' or its hook is a symlink; refusing to use it" >&2
+    return 1
+  fi
+  mkdir -p "$cache/xdg-runtime" "$cache/dotnet-runtime" &&
+    chmod 700 "$cache" "$cache/xdg-runtime" "$cache/dotnet-runtime" || return 1
+  rm -f -- "$hook" || return 1
+  # shellcheck disable=SC2016  # The hook text is shell code that expands when bash sources it.
+  {
+    echo '# Written by firstmate for this agy task (bin/fm-agy-clone-lib.sh).'
+    echo '# agy'"'"'s shell sandbox drops XDG_RUNTIME_DIR; .NET 10 then needs a'
+    echo '# writable $HOME/.dotnet, so name a private folder instead.'
+    printf 'if [ -z "${XDG_RUNTIME_DIR:-}" ]; then export XDG_RUNTIME_DIR=%q; fi\n' "$cache/dotnet-runtime"
+  } > "$hook" && chmod 444 "$hook"
+}
+
+# Prints one agy permission rule per line from <config-dir>/agy-network:
+# read_url(<domain>) for each `host <domain>` line and read_file(<path>) for
+# each `read <absolute-path>` line. Comment and blank lines are ignored. An
+# absent file prints nothing and succeeds. Any other line, a wildcard or
+# rule-syntax character, an IP literal, a relative path, `/`, or a path with a
+# `.` or `..` part refuses with the line named, so a typo never launches a
+# worker with a wider grant.
+fm_agy_network_rules() {  # <config-dir>
+  local file=$1/agy-network line kind value rest n=0
+  [ -e "$file" ] || [ -L "$file" ] || return 0
+  [ -f "$file" ] && [ -r "$file" ] || {
+    echo "error: $file is not a readable file; refusing to launch agy" >&2
+    return 1
+  }
+  while IFS= read -r line || [ -n "$line" ]; do
+    n=$((n + 1))
+    line=${line%%#*}
+    read -r kind value rest <<<"$line" || true
+    [ -n "$kind" ] || continue
+    case "$kind:${rest:-}" in
+      host:)
+        value=$(printf '%s' "$value" | tr '[:upper:]' '[:lower:]')
+        if [[ "$value" =~ ^([a-z0-9]([a-z0-9-]*[a-z0-9])?\.)+[a-z][a-z0-9-]*[a-z0-9]$ ]]; then
+          printf 'read_url(%s)\n' "$value"
+          continue
+        fi
+        ;;
+      read:)
+        # agy's rules take wildcards (read_url(*) grants every host), so a
+        # wildcard or rule-syntax character is refused like `/` itself.
+        if [ "${value#/}" != "$value" ] && [ -n "${value//\//}" ] \
+          && [[ "$value/" != */../* && "$value/" != */./* ]] \
+          && [[ "$value" != *[][*?\(\),{}\\]* && "$value" != *[[:cntrl:]]* ]]; then
+          printf 'read_file(%s)\n' "${value%/}"
+          continue
+        fi
+        ;;
+    esac
+    echo "error: $file line $n is not 'host <domain>' or 'read <absolute-path>' (got '$line'); refusing to launch agy" >&2
+    return 1
+  done <"$file"
 }
 
 # An absent key or file prints nothing and still succeeds, so callers under
@@ -180,10 +278,17 @@ fm_agy_bwrap_resolve() {  # <config-dir>
 # <allow-path> (the clone's .git and the task's status file, inbox, and data
 # folder, in every spelling the brief uses); agy's own folders under <home> are
 # denied to the model; allowNonWorkspaceAccess lets an outside write meet the
-# read-only mount instead of a prompt. The file is replaced atomically.
-fm_agy_settings_write() {  # <file> <home> <allow-path>...
-  local file=$1 home=$2 tmp
+# read-only mount instead of a prompt. Each --rule adds one more allow rule
+# verbatim, as fm_agy_network_rules prints them. The file is replaced
+# atomically.
+fm_agy_settings_write() {  # <file> <home> [--rule <rule>]... <allow-path>...
+  local file=$1 home=$2 tmp rules=''
   shift 2
+  while [ "${1:-}" = --rule ]; do
+    [ "$#" -ge 2 ] || { echo "error: fm_agy_settings_write: --rule needs a value" >&2; return 1; }
+    rules+=$2$'\n'
+    shift 2
+  done
   command -v node >/dev/null 2>&1 || {
     echo "error: node is required to write agy's sandbox settings and was not found on PATH" >&2
     return 1
@@ -191,17 +296,20 @@ fm_agy_settings_write() {  # <file> <home> <allow-path>...
   tmp=$(mktemp "${file%/*}/.${file##*/}.XXXXXX") || return 1
   if ! node -e '
 const fs = require("node:fs");
-const [file, home, ...allow] = process.argv.slice(1);
+const [file, home, rules, ...allow] = process.argv.slice(1);
 const settings = {
   permissions: {
-    allow: [...new Set(allow)].map((p) => "write_file(" + p + ")"),
+    allow: [...new Set([
+      ...allow.map((p) => "write_file(" + p + ")"),
+      ...rules.split("\n").filter(Boolean),
+    ])],
     ask: [],
     deny: [".gemini", ".config/antigravity", ".cache/antigravity"].map((p) => "write_file(" + home + "/" + p + ")"),
   },
   allowNonWorkspaceAccess: true,
 };
 fs.writeFileSync(file, JSON.stringify(settings, null, 2) + "\n");
-' "$tmp" "$home" "$@"; then
+' "$tmp" "$home" "$rules" "$@"; then
     rm -f "$tmp"
     echo "error: could not write agy's sandbox settings to $file" >&2
     return 1
@@ -219,11 +327,14 @@ _fm_agy_quote() {
 # are bound read-only over the writable data folder, so the worker can neither
 # edit nor replace what a relaunch re-renders its brief from. The settings file
 # is bound read-only at its own path, so agy can read it even when it lives
-# under /tmp, which the private task /tmp replaces.
-fm_agy_wrap_words() {  # <bwrap> <clone> <status> <inbox> <data-dir> <task-tmp> <home> <settings>
-  local bwrap=$1 clone=$2 status=$3 inbox=$4 data=$5 tmp=$6 home=$7 settings=$8 path f
+# under /tmp, which the private task /tmp replaces. A non-empty <cache-dir>
+# (prepared by fm_agy_cache_prepare) is bound read-write and named by every
+# package tool's cache variable, a private runtime folder, and BASH_ENV for its
+# hook, so installs never need the read-only home.
+fm_agy_wrap_words() {  # <bwrap> <clone> <status> <inbox> <data-dir> <task-tmp> <home> <settings> [<cache-dir>]
+  local bwrap=$1 clone=$2 status=$3 inbox=$4 data=$5 tmp=$6 home=$7 settings=$8 cache=${9:-} path f
   local -a words
-  for path in "$clone" "$inbox" "$data" "$tmp"; do
+  for path in "$clone" "$inbox" "$data" "$tmp" ${cache:+"$cache"}; do
     [ -d "$path" ] && [ ! -L "$path" ] || {
       echo "error: agy sandbox bind '$path' is not a real directory; refusing to launch" >&2
       return 1
@@ -235,6 +346,13 @@ fm_agy_wrap_words() {  # <bwrap> <clone> <status> <inbox> <data-dir> <task-tmp> 
       return 1
     }
   done
+  if [ -n "$cache" ]; then
+    path=$(fm_agy_cache_env_path "$cache")
+    [ -d "$cache/xdg-runtime" ] && [ ! -L "$cache/xdg-runtime" ] && [ -f "$path" ] && [ ! -L "$path" ] || {
+      echo "error: agy package cache '$cache' is not prepared; refusing to launch" >&2
+      return 1
+    }
+  fi
   mkdir -p "$tmp/gotmp" "$home/.gemini/antigravity-cli" "$home/.config/antigravity" "$home/.cache/antigravity" || return 1
   words=("$bwrap" --die-with-parent --unshare-pid
     --ro-bind / / --dev /dev --proc /proc
@@ -250,6 +368,23 @@ fm_agy_wrap_words() {  # <bwrap> <clone> <status> <inbox> <data-dir> <task-tmp> 
   for path in "$home/.gemini/antigravity-cli" "$home/.config/antigravity" "$home/.cache/antigravity"; do
     words+=(--bind "$path" "$path")
   done
+  if [ -n "$cache" ]; then
+    words+=(--bind "$cache" "$cache"
+      --setenv BASH_ENV "$(fm_agy_cache_env_path "$cache")"
+      --setenv BUN_INSTALL_CACHE_DIR "$cache/bun"
+      --setenv npm_config_cache "$cache/npm"
+      --setenv UV_CACHE_DIR "$cache/uv"
+      --setenv UV_PYTHON_INSTALL_DIR "$cache/uv-python"
+      --setenv UV_LINK_MODE copy
+      --setenv PIP_CACHE_DIR "$cache/pip"
+      --setenv NUGET_PACKAGES "$cache/nuget/packages"
+      --setenv NUGET_HTTP_CACHE_PATH "$cache/nuget/http"
+      --setenv NUGET_PLUGINS_CACHE_PATH "$cache/nuget/plugins"
+      --setenv DOTNET_CLI_HOME "$cache/dotnet"
+      --setenv DOTNET_NOLOGO 1
+      --setenv DOTNET_CLI_TELEMETRY_OPTOUT 1
+      --setenv XDG_RUNTIME_DIR "$cache/xdg-runtime")
+  fi
   words+=(--chdir "$clone" --)
   for f in "${words[@]}"; do
     _fm_agy_quote "$f"
@@ -342,12 +477,22 @@ fm_agy_inbox_quarantine() {  # <state> <id>
   printf '%s' "$quarantine"
 }
 
-# Removes a task's clone directory and settings file. The caller owns the
-# landed-work decision; this only refuses a path that is not the task's clone.
+# Removes a task's clone directory, package cache, and settings file. The
+# caller owns the landed-work decision; this only refuses a path that is not
+# the task's clone or cache.
 fm_agy_clone_remove() {  # <state> <id>
-  local state=$1 id=$2 clone
+  local state=$1 id=$2 clone cache
   clone=$(fm_agy_clone_path "$state" "$id")
-  rm -f -- "$(fm_agy_settings_path "$state" "$id")"
+  cache=$(fm_agy_cache_path "$state" "$id")
+  rm -f -- "$(fm_agy_settings_path "$state" "$id")" "$(fm_agy_cache_env_path "$cache")"
+  if [ -e "$cache" ] || [ -L "$cache" ]; then
+    [ -d "$cache" ] && [ ! -L "$cache" ] || {
+      echo "error: agy cache path '$cache' is not a real directory; refusing to remove it" >&2
+      return 1
+    }
+    chmod -R u+w -- "$cache" 2>/dev/null || true
+    rm -rf -- "$cache"
+  fi
   [ -e "$clone" ] || [ -L "$clone" ] || return 0
   [ -d "$clone" ] && [ ! -L "$clone" ] || {
     echo "error: agy clone path '$clone' is not a real directory; refusing to remove it" >&2

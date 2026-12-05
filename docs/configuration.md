@@ -107,7 +107,7 @@ Each effective `FM_HOME` contains private operational directories.
 - One-shot Bearings reconcile requests under `state/reconcile-notify/`.
 - Private secondmate config-reread generations with their retry and quarantine state.
 - Per-task steering-inbox records under `state/<id>.inbox/` (`bin/fm-task-inbox-lib.sh`).
-- Private agy clones under `state/agy-clones/<id>/` and per-launch agy settings in `state/<id>.agy-settings.json` (`bin/fm-agy-clone-lib.sh`).
+- Private agy clones under `state/agy-clones/<id>/`, per-launch agy settings in `state/<id>.agy-settings.json`, and, with `config/agy-network`, per-task package caches under `state/agy-caches/<id>/` with their read-only shell hooks `state/agy-caches/<id>.bash-env` (`bin/fm-agy-clone-lib.sh`).
 - Parent-owned secondmate pending-reply records under `state/pending-replies/` (`bin/fm-pending-reply-lib.sh`).
 
 `config/` holds local gitignored operating choices, including explicit extension bindings under `config/extensions.d/`.
@@ -1403,6 +1403,30 @@ Comment and blank lines are ignored; any other content than one absolute path re
 The namespace probe runs on every launch and relaunch, so a change takes effect at the next launch without a restart.
 `bin/fm-agy-clone.sh bwrap` prints the path a launch would use now, or each candidate and why it failed.
 The file is not inherited into secondmate homes.
+
+## agy network (config/agy-network)
+
+agy's own auto-mode shell sandbox runs each command with no network and with the home directory hidden, so a package install there fails and agy retries it outside that sandbox, in the outer sandbox with the full network.
+The optional local, gitignored `config/agy-network` lets those installs run inside agy's sandbox instead, reaching only the hosts it lists.
+Each line is one of:
+
+- `host <domain>` grants the domain and its subdomains through agy's own proxy, as an agy `read_url(<domain>)` rule.
+- `read <absolute-path>` makes a file or folder visible, read-only, inside agy's sandbox, as an agy `read_file(<path>)` rule; list each tool installed under the home directory, such as `~/.bun/bin`, `~/.local/bin/uv`, or an nvm Node.js version folder.
+
+Comment and blank lines are ignored.
+A wildcard or rule-syntax character (`*`, `?`, brackets, braces, parentheses, a comma, or a backslash), an IP literal, a relative path, `/`, a path with a `.` or `..` part, or any other line refuses the launch with the line named, so a typo never widens the grant.
+An absent file keeps today's behavior: no shell-sandbox network and no package cache.
+
+With the file present, each agy ship or scout also gets a disk-backed package cache at `state/agy-caches/<id>/`, kept across relaunches and removed with the task's clone.
+The outer sandbox names it in the cache variables of bun, npm, uv, pip, NuGet, and the dotnet CLI, and agy's file tool may write it.
+Beside it, `state/agy-caches/<id>.bash-env` is a read-only shell hook named by `BASH_ENV`: agy's sandbox drops `XDG_RUNTIME_DIR`, and .NET 10 then needs a writable `$HOME/.dotnet` for its named locks, so the hook names a private runtime folder inside the cache instead.
+
+A listed host accepts every HTTP method, not only downloads, so list only hosts the projects need.
+`127.0.0.1`, `localhost`, and other IP literals stay unreachable through agy's proxy, and the sandbox still hides credentials, agent sockets, and container sockets.
+The file does not stop agy from retrying a failed command outside its sandbox; it only removes the most common reason to.
+Changes take effect at the next launch or relaunch without a restart.
+The file is not inherited into secondmate homes.
+[`verification/agy.md`](verification/agy.md#shell-sandbox-network-agy-1525) records the evidence and a host list for bun, Node.js, Python with uv, dotnet, and GitHub.
 
 ## Persistent managed-policy failover
 

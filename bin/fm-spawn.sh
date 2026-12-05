@@ -3043,6 +3043,7 @@ fi
 AGY_STATE_REAL=
 AGY_CLONE_DIR=
 AGY_COLLECTED_HEAD=
+AGY_NETWORK_RULES=
 if [ "$KIND" != secondmate ] && { [ "$HARNESS" = agy ] || [ "$RELAUNCH_AGY_CLONE" = 1 ]; }; then
   if ! mkdir -p "$STATE" || ! AGY_STATE_REAL=$(cd "$STATE" && pwd -P); then
     echo "error: could not resolve the state directory that holds task $ID's agy clone" >&2
@@ -3062,6 +3063,12 @@ if [ "$HARNESS" = agy ] && [ "$KIND" != secondmate ]; then
   # created, so a host with no working bwrap refuses with its named reason.
   AGY_BWRAP=$(fm_agy_bwrap_resolve "$CONFIG") || {
     echo "error: refusing to launch agy for task $ID without its sandbox" >&2
+    exit 1
+  }
+  # The opt-in shell-sandbox network grants, read before anything is created
+  # so an invalid file refuses the launch with its line named.
+  AGY_NETWORK_RULES=$(fm_agy_network_rules "$CONFIG") || {
+    echo "error: refusing to launch agy for task $ID with an invalid $CONFIG/agy-network" >&2
     exit 1
   }
   if [ "$RELAUNCH" -eq 1 ] && ! agy_refusal=$(fm_agy_relaunch_check "$AGY_STATE_REAL" "$ID" "$RELAUNCH_META" "$KIND" "$HARNESS"); then
@@ -7249,9 +7256,26 @@ agy)
   fi
   agy_settings_allow=("$WT/.git" "$(real_path_or_raw "$WT")/.git" "$STATE/$ID.status" "$AGY_STATUS"
     "$STATE/$ID.inbox" "$AGY_INBOX" "$DATA/$ID" "$AGY_DATA_REAL")
-  fm_agy_settings_write "$AGY_SETTINGS" "$HOME" "${agy_settings_allow[@]}" || exit 1
+  agy_rule_args=()
+  AGY_CACHE=
+  if [ -n "$AGY_NETWORK_RULES" ]; then
+    # config/agy-network opts this task's shell sandbox into the listed hosts
+    # and read paths, with a disk-backed package cache kept across relaunches.
+    AGY_CACHE=$(fm_agy_cache_path "$AGY_STATE_REAL" "$ID")
+    fm_agy_cache_prepare "$AGY_CACHE" || {
+      echo "error: could not prepare task $ID's agy package cache" >&2
+      exit 1
+    }
+    agy_settings_allow+=("$AGY_CACHE")
+    while IFS= read -r agy_rule; do
+      agy_rule_args+=(--rule "$agy_rule")
+    done <<<"$AGY_NETWORK_RULES"
+    agy_rule_args+=(--rule "read_file($(fm_agy_cache_env_path "$AGY_CACHE"))")
+  fi
+  fm_agy_settings_write "$AGY_SETTINGS" "$HOME" "${agy_rule_args[@]+"${agy_rule_args[@]}"}" \
+    "${agy_settings_allow[@]}" || exit 1
   AGY_WRAP=$(fm_agy_wrap_words "$AGY_BWRAP" "$(real_path_or_raw "$WT")" "$AGY_STATUS" "$AGY_INBOX" \
-    "$AGY_DATA_REAL" "$TASK_TMP" "$HOME" "$AGY_SETTINGS") || {
+    "$AGY_DATA_REAL" "$TASK_TMP" "$HOME" "$AGY_SETTINGS" "$AGY_CACHE") || {
     echo "error: could not build task $ID's agy sandbox command" >&2
     exit 1
   }
