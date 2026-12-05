@@ -36,6 +36,34 @@ test_bare_shell_glyphs_are_unknown() {
   pass "fm_composer_classify_content: a bare shell prompt glyph (>/\$/%/#) reads unknown, never empty"
 }
 
+test_agy_exit_requires_the_live_idle_frame() {
+  local rule='────────────────────────────────' footer='? for shortcuts         Gemini 4 Neon · high'
+  local hint='> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)'
+  local screen shell_prompt
+  screen=$(printf '%s\n' "$rule" '>' "$rule" "$footer")
+  [ "$(fm_composer_classify_agy_exit_screen "$screen")" = empty ] \
+    || fail "the complete agy frame must read empty in the exit guard"
+  [ "$(fm_composer_classify_screen 'styled=0' "$screen")" = unknown ] \
+    || fail "the generic classifier must keep treating the same > row as unproven"
+  [ "$(fm_composer_classify_agy_exit_screen "$(printf '%s\n' "$rule" "$hint" "$rule" '? for shortcuts         auto · Gemini 4 Neon · high')")" = empty ] \
+    || fail "the agy mode hint with the corresponding idle mode cell must read empty"
+  [ "$(fm_composer_classify_agy_exit_screen "$(printf '%s\n' "$rule" "$hint" "$rule" "$footer")")" = pending ] \
+    || fail "an idle footer without the matching mode cell cannot prove that the hint is empty input"
+  [ "$(fm_composer_classify_agy_exit_screen "$(printf '%s\n' "$rule" "$hint" "$rule" '               auto · Gemini 4 Neon · high')")" = unknown ] \
+    || fail "typing the exact agy mode hint must not prove empty without the idle footer"
+  [ "$(fm_composer_classify_agy_exit_screen "$(printf '%s\n' '>' "$rule" "$footer")")" = unknown ] \
+    || fail "the agy footer alone must not prove a container"
+  [ "$(fm_composer_classify_agy_exit_screen "$(printf '%s\n' "$screen" 'esc to cancel')")" = unknown ] \
+    || fail "a busy footer below an idle-looking frame must refuse"
+  for shell_prompt in '>' '$'; do
+    [ "$(fm_composer_classify_agy_exit_screen "$shell_prompt")" = unknown ] \
+      || fail "the agy exit guard must not prove a bare shell prompt empty"
+    [ "$(fm_composer_classify_agy_exit_screen "$(printf '%s\n' "$screen" "$shell_prompt")")" = unknown ] \
+      || fail "a shell prompt below a stale agy frame must invalidate that frame"
+  done
+  pass "agy exit composer: both rules and the pinned idle footer are required"
+}
+
 test_stripped_unbordered_content_uses_plain_content() {
   local plain out
   for plain in '$' 'user@host $'; do
@@ -1750,6 +1778,7 @@ test_composer_widening_is_kiro_only() {
 }
 
 test_bare_shell_glyphs_are_unknown
+test_agy_exit_requires_the_live_idle_frame
 test_stripped_unbordered_content_uses_plain_content
 test_bare_shell_prompt_with_command_is_not_empty
 test_bordered_shell_glyph_is_empty

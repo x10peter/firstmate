@@ -407,7 +407,8 @@ for _teardown_source in \
   fm-dod-lib.sh \
   fm-wake-lib.sh \
   fm-path-lib.sh \
-  fm-lease-lib.sh
+  fm-lease-lib.sh \
+  fm-agy-clone-lib.sh
 do
   teardown_require_source "$SCRIPT_DIR/$_teardown_source"
 done
@@ -567,6 +568,8 @@ fm_backlog_directory_present "$STATE" "state directory" || {
 # leases).
 # shellcheck source=bin/fm-lease-lib.sh
 . "$SCRIPT_DIR/fm-lease-lib.sh"
+# shellcheck source=bin/fm-agy-clone-lib.sh
+. "$SCRIPT_DIR/fm-agy-clone-lib.sh"
 # Role partition: forced teardown discards work, and the supervision branch
 # never discards anything - only an ordinary landed-work teardown is branch
 # territory (contract: bin/fm-lease-lib.sh).
@@ -1314,6 +1317,19 @@ ORCA_PATH_MATCH_VERIFIED=0
 CLEANUP_RECOVERY=$TEARDOWN_CLEANUP_RECOVERY
 
 KIND=$TEARDOWN_META_KIND
+# An agy task's worktree is a private clone the agy worker could write, Git
+# config included, so teardown never runs Git or no-mistakes in it. Its
+# landed-work proof is the head bin/fm-agy-clone.sh collect recorded, and its
+# cleanup is deleting the clone (bin/fm-agy-clone-lib.sh owns both).
+TEARDOWN_AGY_CLONE=0
+if fm_agy_clone_meta_is "$META"; then
+  TEARDOWN_AGY_CLONE=1
+  TEARDOWN_AGY_STATE_REAL=$(cd "$STATE" && pwd -P) || exit 1
+  if [ "$WT" != "$(fm_agy_clone_path "$TEARDOWN_AGY_STATE_REAL" "$ID")" ]; then
+    echo "REFUSED: task $ID's record names agy clone ${WT:-<missing>}, not its own clone path $(fm_agy_clone_path "$TEARDOWN_AGY_STATE_REAL" "$ID"); nothing was changed - not even with --force." >&2
+    exit 1
+  fi
+fi
 TEARDOWN_POOL_SLOT_LOST=0
 EXPECTED_TREEHOUSE_PROJECT_LOCK=
 if [ "$KIND" != secondmate ] && [ "$BACKEND" != orca ] \
@@ -3858,7 +3874,15 @@ if [ "$BACKEND" = orca ] && [ "$KIND" != scout ] && [ "$KIND" != secondmate ] &&
   ORCA_PATH_MATCH_VERIFIED=1
 fi
 
-if teardown_owns_worktree && [ -d "$WT" ] && [ "$FORCE" != "--force" ]; then
+if [ "$TEARDOWN_AGY_CLONE" = 1 ]; then
+  if [ "$KIND" = ship ] && [ "$FORCE" != "--force" ] \
+     && { [ -e "$WT" ] || [ -L "$WT" ]; } \
+     && ! fm_agy_sha_valid "$(fm_agy_collected_head "$META")"; then
+    echo "REFUSED: agy ship task $ID's commits in its private clone $WT have not been collected." >&2
+    echo "Collect them with bin/fm-agy-clone.sh collect $ID, or get explicit OK to discard them, then --force." >&2
+    exit 1
+  fi
+elif teardown_owns_worktree && [ -d "$WT" ] && [ "$FORCE" != "--force" ]; then
   if validate_worktree_teardown_safety; then
     :
   else
@@ -3906,8 +3930,8 @@ fi
 # leaked process can own live work in this exact worktree. Not for
 # kind=secondmate: a secondmate home's own runtime lifecycle is owned by the
 # dedicated process-event and firstmate-home removal machinery further below,
-# not by task-worktree cleanup.
-if [ "$KIND" != secondmate ] && teardown_owns_worktree; then
+# not by task-worktree cleanup. An agy clone never runs no-mistakes.
+if [ "$KIND" != secondmate ] && [ "$TEARDOWN_AGY_CLONE" = 0 ] && teardown_owns_worktree; then
   conclude_task_no_mistakes_run "$WT"
 fi
 
@@ -4002,7 +4026,9 @@ if [ "$BACKEND" = herdr ]; then
   fi
 fi
 
-if [ "$KIND" != secondmate ] && teardown_owns_worktree; then
+if [ "$TEARDOWN_AGY_CLONE" = 1 ]; then
+  reap_task_worktree_processes worktree "$WT" "$TASK_TMP"
+elif [ "$KIND" != secondmate ] && teardown_owns_worktree; then
   reap_task_worktree_processes worktree "$WT" "$TASK_TMP"
 elif [ "$KIND" != secondmate ]; then
   reap_task_worktree_processes tasktmp "$TASK_TMP"
@@ -4010,8 +4036,8 @@ fi
 
 # A worker can write after the first proof, including while its run is concluded
 # or its processes exit. Inspect the stopped copy before dropping its branch or
-# returning it on either backend path.
-if teardown_owns_worktree && [ -d "$WT" ] && [ "$FORCE" != "--force" ]; then
+# returning it on either backend path. An agy clone is never inspected with Git.
+if [ "$TEARDOWN_AGY_CLONE" = 0 ] && teardown_owns_worktree && [ -d "$WT" ] && [ "$FORCE" != "--force" ]; then
   validate_worktree_teardown_safety || exit 1
 fi
 
@@ -4084,7 +4110,7 @@ else
   fi
 fi
 
-if [ "$KIND" = ship ] && teardown_owns_worktree && [ -e "$CONFIG/pipeline-spend" ]; then
+if [ "$KIND" = ship ] && [ "$TEARDOWN_AGY_CLONE" = 0 ] && teardown_owns_worktree && [ -e "$CONFIG/pipeline-spend" ]; then
   FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$STATE" FM_DATA_OVERRIDE="$DATA" FM_CONFIG_OVERRIDE="$CONFIG" \
     "$SCRIPT_DIR/fm-pipeline-spend.sh" record "$ID" >/dev/null \
     || echo "warning: could not record $ID's no-mistakes pipeline spend; cleanup continues" >&2
@@ -4135,6 +4161,11 @@ if [ "$BACKEND" = orca ] && [ "$KIND" != secondmate ]; then
   fm_backend_remove_worktree "$BACKEND" "$ORCA_WORKTREE_ID"
 elif [ "$KIND" != secondmate ] && ! teardown_owns_worktree; then
   :
+elif [ "$TEARDOWN_AGY_CLONE" = 1 ]; then
+  fm_agy_clone_remove "$TEARDOWN_AGY_STATE_REAL" "$ID" || {
+    echo "error: could not remove task $ID's agy clone $WT; teardown aborted" >&2
+    exit 1
+  }
 elif [ -d "$WT" ] && [ "$KIND" != secondmate ]; then
   branch=$(git -C "$WT" rev-parse --abbrev-ref HEAD 2>/dev/null || echo HEAD)
   if [ "$branch" != "HEAD" ]; then

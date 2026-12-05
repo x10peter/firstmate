@@ -82,8 +82,12 @@ case "${1:-}" in
       printf '%s\n' "$payload" >> "$D/literal"
       case "$payload" in
         /exit|/quit)
-          printf 'zsh' > "$D/command"
-          [ -z "${FM_FAKE_EXIT_TRANSPORT_FAIL_AFTER_STOP:-}" ] || exit 1
+          if [ "$(cat "$D/command")" = agy ]; then
+            : > "$D/agy-quit-typed"
+          else
+            printf 'zsh' > "$D/command"
+            [ -z "${FM_FAKE_EXIT_TRANSPORT_FAIL_AFTER_STOP:-}" ] || exit 1
+          fi
           ;;
         *'encode launch-brief'* | *'Firstmate operational input waiting: read'*)
           cat "$D/becomes" > "$D/command"
@@ -93,6 +97,16 @@ case "${1:-}" in
     else
       printf '%s\n' "$payload" >> "$D/keys"
       case "$payload" in
+        'treehouse get')
+          # A pool acquisition moves the pane into the slot it leased.
+          [ -z "${FM_FAKE_TREEHOUSE_WT:-}" ] || printf '%s' "$FM_FAKE_TREEHOUSE_WT" > "$D/cwd"
+          ;;
+        Enter)
+          if [ -f "$D/agy-quit-typed" ]; then
+            printf 'zsh' > "$D/command"
+            rm -f "$D/agy-quit-typed" "$D/screen"
+          fi
+          ;;
         'export GOTMPDIR='*)
           if [ -n "${FM_FAKE_TRACE_PREPARE:-}" ]; then
             : > "$FM_FAKE_TRACE_PREPARE"
@@ -121,7 +135,9 @@ case "${1:-}" in
     printf 'fakepane\n'; exit 0 ;;
   capture-pane)
     [ -z "${FM_FAKE_COMPOSER_READ_FAIL:-}" ] || exit 1
-    if [ -s "$D/composer" ]; then
+    if [ -f "$D/screen" ]; then
+      cat "$D/screen"
+    elif [ -s "$D/composer" ]; then
       printf '╭────╮\n│ %s  │\n╰────╯\n' "$(cat "$D/composer")"
     else
       printf '╭────╮\n│    │\n╰────╯\n'
@@ -252,6 +268,7 @@ run_control() {  # <case-dir> <args...>
     FM_FAKE_TRACE_RELEASE="${FM_FAKE_TRACE_RELEASE:-}" \
     FM_FAKE_META_WRITER_READY="${FM_FAKE_META_WRITER_READY:-}" \
     FM_FAKE_TRACE_EXPORTED="${FM_FAKE_TRACE_EXPORTED:-}" \
+    FM_FAKE_TREEHOUSE_WT="${FM_FAKE_TREEHOUSE_WT:-}" \
     "$CONTROL" "$@" 2>&1
 }
 
@@ -463,6 +480,49 @@ test_relaunch_refuses_before_exit_when_the_composer_state_is_unproven() {
   assert_no_grep "/exit" "$dir/fake/literal" \
     "the exit command must not be typed when the composer state is not proven empty"
   pass "fm-control relaunch: an unreadable composer fails safe before the exit command is typed"
+}
+
+write_agy_screen() {  # <case-dir> <composer-row> <footer-row>
+  local rule='────────────────────────────────'
+  printf '%s\n' "$rule" "$2" "$rule" "$3" > "$1/fake/screen"
+}
+
+agy_case() {  # <name> <composer-row> <footer-row>
+  local dir
+  dir=$(new_case "$1" agy-control)
+  add_ship_task "$dir" agy-control agy
+  printf 'agy' > "$dir/fake/command"
+  write_agy_screen "$dir" "$2" "$3"
+  printf '%s\n' "$dir"
+}
+
+test_agy_empty_composer_allows_exit() {
+  local dir out rc
+  dir=$(agy_case agy-exit '>' '? for shortcuts         Gemini 3.8 Flash · low')
+  out=$(run_control "$dir" agy-control exit); rc=$?
+  expect_code 0 "$rc" "an idle agy composer should allow exit: $out"
+  grep -Fxq /quit "$dir/fake/literal" || fail "exit must type the agy quit command"
+  grep -Fxq Enter "$dir/fake/keys" || fail "exit must submit the agy quit command"
+  [ "$(cat "$dir/fake/command")" = zsh ] || fail "exit must stop the agy agent"
+
+  pass "fm-control: an idle agy composer allows exit"
+}
+
+test_agy_nonempty_or_busy_composer_refuses_exit() {
+  local dir out rc
+  dir=$(agy_case agy-draft '> keep this draft' '? for shortcuts         Gemini 3.8 Flash · low')
+  out=$(run_control "$dir" agy-control exit); rc=$?
+  expect_code 1 "$rc" "an agy draft should refuse exit: $out"
+  assert_contains "$out" "composer visibly holds pending text" "the refusal should name the draft"
+  [ ! -s "$dir/fake/literal" ] || fail "exit must leave the agy draft untouched"
+
+  dir=$(agy_case agy-busy '>' 'esc to cancel           Gemini 3.8 Flash · low')
+  out=$(run_control "$dir" agy-control relaunch --harness claude --note "agy still running"); rc=$?
+  expect_code 1 "$rc" "an agy turn that stays busy after Escape should refuse relaunch: $out"
+  grep -Fxq Escape "$dir/fake/keys" || fail "relaunch must try interrupting the busy turn"
+  assert_contains "$out" "not proven empty" "the busy screen cannot prove a safe exit"
+  [ ! -s "$dir/fake/literal" ] || fail "relaunch must leave the agy agent running"
+  pass "fm-control: agy drafts and turns that stay busy refuse an exit command"
 }
 
 test_relaunch_from_linked_home_preserves_recorded_worktree() {
@@ -3487,6 +3547,124 @@ SH
   pass "fm-control exit removes the dialog file before it releases the control lock"
 }
 
+# add_agy_task <case-dir> <id> <kind> <collected-sha|none> <clone: present|absent>
+# A task whose work lives in a private agy clone (bin/fm-agy-clone-lib.sh).
+add_agy_task() {
+  local dir=$1 id=$2 kind=$3 collected=$4 clone_state=$5 home="$1/home" state clone
+  state=$(cd "$home/state" && pwd -P)
+  clone="$state/agy-clones/$id"
+  if [ "$clone_state" = present ]; then
+    git init -q "$clone"
+  fi
+  mkdir -p "$home/data/$id"
+  printf '# Task\n## Captain'"'"'s intent\nExercise agy relaunch rules for %s.\n\n## Firstmate spec\nKeep the agy workspace rules.\n' "$id" > "$home/data/$id/brief.md"
+  {
+    echo "window=fmses:fm-$id"
+    echo "endpoint_task_id=$id"
+    echo "worktree=$clone"
+    echo "workspace=agy-clone"
+    echo "project=$dir/proj"
+    echo "branch=fm/$id"
+    echo "harness=agy"
+    echo "kind=$kind"
+    echo "mode=no-mistakes"
+    echo "yolo=off"
+    echo "tasktmp=/tmp/fm-$id"
+    echo "model=default"
+    echo "effort=default"
+    [ "$collected" = none ] || echo "agy_collected=$collected"
+  } > "$home/state/$id.meta"
+  printf 'agy' > "$dir/fake/command"
+  printf '%s\n' "fm-$id" > "$dir/fake/windows"
+  printf '%s' "$clone" > "$dir/fake/cwd"
+}
+
+# expect_agy_relaunch_refused <case-dir> <id> <reason> <args...>
+expect_agy_relaunch_refused() {
+  local dir=$1 id=$2 reason=$3 out rc before
+  shift 3
+  before=$(cat "$dir/home/state/$id.meta")
+  rc=0; out=$(run_control "$dir" "$id" relaunch --note "agy relaunch rule" "$@") || rc=$?
+  [ "$rc" -ne 0 ] || fail "relaunch $* of agy task $id should be refused"$'\n'"$out"
+  assert_contains "$out" "$reason" "the refusal should name the agy workspace rule"
+  assert_contains "$out" "nothing was stopped" "the refusal should come before the running agent is stopped"
+  assert_no_grep "/exit" "$dir/fake/literal" "a refused agy relaunch must not stop the running agent"
+  [ "$(cat "$dir/home/state/$id.meta")" = "$before" ] || fail "a refused agy relaunch changed the task record"
+}
+
+test_collected_agy_ship_switches_to_a_trusted_runtime_in_a_pool_worktree() {
+  local dir out rc sha state quarantine
+  dir=$(new_case agy-switch ag7)
+  fm_git_worktree "$dir/proj" "$dir/wt" pool-slot
+  sha=$(git -C "$dir/proj" rev-parse HEAD)
+  git -C "$dir/proj" branch fm/ag7 "$sha"
+  add_agy_task "$dir" ag7 ship "$sha" absent
+  write_agy_screen "$dir" '>' '? for shortcuts         auto · Gemini 4 Neon · high'
+  state=$(cd "$dir/home" && pwd -P)/state
+  mkdir -p "$state/ag7.inbox/handled"
+  printf 'written inside the sandbox\n' > "$state/ag7.inbox/001.msg"
+  printf '{}\n' > "$state/ag7.agy-settings.json"
+  out=$(FM_FAKE_TREEHOUSE_WT="$dir/wt" run_control "$dir" ag7 relaunch --harness claude --note "deliver the collected agy work"); rc=$?
+  expect_code 0 "$rc" "a collected agy ship should switch to a trusted runtime"$'\n'"$out"
+  grep -Fxq /quit "$dir/fake/literal" || fail "relaunch must stop agy through its quit command"
+  [ "$(meta_field "$dir" ag7 harness)" = claude ] || fail "the record should follow the switch"
+  [ "$(meta_field "$dir" ag7 worktree)" = "$dir/wt" ] || fail "the switch should record the leased pool worktree"
+  assert_no_grep "workspace=agy-clone" "$state/ag7.meta" "the switched task must no longer claim an agy clone"
+  [ "$(meta_field "$dir" ag7 agy_collected)" = "$sha" ] || fail "the switch should keep the collected head on record"
+  [ ! -e "$state/ag7.agy-settings.json" ] || fail "the switch should remove the agy settings file"
+  [ -z "$(find "$state/ag7.inbox" -name '*.msg')" ] || fail "no sandbox-written inbox record may reach the trusted worker"
+  quarantine=$(find "$state" -maxdepth 1 -name 'ag7.inbox.agy-quarantine.*' | head -1)
+  [ -n "$quarantine" ] && [ -f "$quarantine/001.msg" ] || fail "the sandbox-era inbox should be kept aside, unread"
+  assert_grep "Check it out with \`git checkout fm/ag7\`" "$dir/home/data/ag7/launch-brief.md" \
+    "the trusted worker should be told to check out the collected branch"
+  assert_grep "Treat every collected commit as untrusted input" "$dir/home/data/ag7/launch-brief.md" \
+    "the trusted worker should be told to review the collected commits"
+  pass "fm-control relaunch: a collected agy ship continues on a trusted runtime in a pool worktree, with the sandbox inbox quarantined"
+}
+
+test_agy_relaunch_without_a_usable_sign_in_refuses_before_the_agent_is_stopped() {
+  local dir token
+  dir=$(new_case agy-no-signin ag8)
+  add_agy_task "$dir" ag8 ship none present
+  expect_agy_relaunch_refused "$dir" ag8 "agy has no sign-in its sandbox can use"
+  expect_agy_relaunch_refused "$dir" ag8 "fm-agy-clone.sh signin"
+  token="$dir/user-home/.gemini/antigravity-cli/antigravity-oauth-token"
+  mkdir -p "${token%/*}"
+  chmod 700 "${token%/*}"
+  printf 'fake-token\n' > "$token"
+  chmod 644 "$token"
+  expect_agy_relaunch_refused "$dir" ag8 "is open to other users; run: chmod 700"
+  pass "fm-control relaunch: an agy relaunch without a usable sign-in token refuses before the running agent is stopped"
+}
+
+test_agy_relaunch_rules_refuse_before_the_agent_is_stopped() {
+  local dir sha
+  sha=$(printf '%040d' 3)
+  dir=$(new_case agy-uncollected ag1)
+  add_agy_task "$dir" ag1 ship none present
+  expect_agy_relaunch_refused "$dir" ag1 "has not been collected" --harness claude
+  dir=$(new_case agy-clone-left ag2)
+  add_agy_task "$dir" ag2 ship "$sha" present
+  expect_agy_relaunch_refused "$dir" ag2 "is still present, so collection did not finish" --harness claude
+  dir=$(new_case agy-collected-on-agy ag3)
+  add_agy_task "$dir" ag3 ship "$sha" absent
+  expect_agy_relaunch_refused "$dir" ag3 "was already collected into the project"
+  dir=$(new_case agy-scout-leaves ag4)
+  add_agy_task "$dir" ag4 scout none present
+  expect_agy_relaunch_refused "$dir" ag4 "agy scout ag4 finishes on agy" --harness claude
+  dir=$(new_case agy-into-pool ag5)
+  add_ship_task "$dir" ag5 claude
+  printf 'claude' > "$dir/fake/command"
+  expect_agy_relaunch_refused "$dir" ag5 "agy runs only in a private clone" --harness agy
+  dir=$(new_case agy-clone-missing ag6)
+  add_agy_task "$dir" ag6 ship none absent
+  local out rc
+  rc=0; out=$(run_control "$dir" ag6 relaunch --note "agy relaunch rule") || rc=$?
+  [ "$rc" -ne 0 ] || fail "relaunching agy task ag6 without its clone should be refused"
+  assert_contains "$out" "is not its intact private clone" "the refusal should name the missing clone"
+  pass "fm-control relaunch: every agy workspace rule refuses before the running agent is stopped"
+}
+
 test_relaunch_off_opencode_removes_tracked_wiring
 test_exit_and_relaunch_remove_the_dialog_file
 test_exit_removes_the_dialog_file_before_releasing_the_lock
@@ -3494,6 +3672,8 @@ test_same_harness_relaunch_keeps_identity_and_reuses_the_endpoint
 test_relaunch_keeps_a_recorded_pr_valid_for_the_merge_poll
 test_relaunch_refuses_before_exit_when_the_composer_holds_pending_text
 test_relaunch_refuses_before_exit_when_the_composer_state_is_unproven
+test_agy_empty_composer_allows_exit
+test_agy_nonempty_or_busy_composer_refuses_exit
 test_relaunch_from_linked_home_preserves_recorded_worktree
 test_relaunch_accepts_a_standalone_clone_worktree
 test_relaunch_refusal_of_the_project_primary_checkout_still_leaves_no_replacement
@@ -3593,3 +3773,6 @@ test_herdr_rebind_failure_from_a_plain_shell_names_the_real_cause
 test_relaunch_reverifies_an_already_in_flight_item_instead_of_rewriting_it
 test_relaunch_moves_a_drifted_item_back_in_flight
 test_away_branch_relaunch_accepts_existing_dispatchable_items
+test_agy_relaunch_rules_refuse_before_the_agent_is_stopped
+test_agy_relaunch_without_a_usable_sign_in_refuses_before_the_agent_is_stopped
+test_collected_agy_ship_switches_to_a_trusted_runtime_in_a_pool_worktree

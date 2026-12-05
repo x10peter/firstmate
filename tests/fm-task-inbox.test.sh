@@ -204,6 +204,30 @@ test_write_is_durable_and_exact() {
 # The doorbell may land in a pane whose agent has exited, where it is a shell
 # command line. Execute the real line in real shells and assert it is inert:
 # exit 0, no output, and nothing in the inbox touched.
+# An agy sandbox grants the worker write access to its own inbox, so a link it
+# plants where the library writes next must never redirect that write.
+test_writes_never_follow_a_planted_link() {
+  local state dir outside name rec
+  state="$TMP_ROOT/planted/state"; mkdir -p "$state"
+  outside="$TMP_ROOT/planted/outside"; mkdir -p "$outside"
+  rec=$(inbox_lib "$state" fm_task_inbox_write "$state" t1 "first") || fail "inbox write failed"
+  dir="$state/t1.inbox"
+  for name in .busy-state .retry-ring 002.msg; do
+    printf 'keep\n' > "$outside/$name"
+    ln -s "$outside/$name" "$dir/$name"
+  done
+  inbox_lib "$state" fm_task_inbox_record_busy "$state" t1 "$rec" >/dev/null || fail "busy record failed"
+  inbox_lib "$state" fm_task_inbox_mark_retry "$state" t1 "$rec" || fail "retry mark failed"
+  inbox_lib "$state" fm_task_inbox_write "$state" t1 "second" >/dev/null || fail "second inbox write failed"
+  for name in .busy-state .retry-ring 002.msg; do
+    [ "$(cat "$outside/$name")" = keep ] || fail "a write followed the planted link at $name"
+  done
+  for name in .busy-state .retry-ring; do
+    [ -f "$dir/$name" ] && [ ! -L "$dir/$name" ] || fail "$name should be replaced by a regular file"
+  done
+  pass "task inbox: writes never follow a link planted in the inbox"
+}
+
 test_doorbell_is_a_shell_noop() {
   local state task rec doorbell sh out before after marker
   state="$TMP_ROOT/noop/state"
@@ -1608,3 +1632,4 @@ test_watcher_retry_keeps_a_newer_mark
 test_watcher_escalates_once_after_budget
 test_watcher_dead_pane_escalates_once_without_ringing
 test_watcher_dead_pane_ignores_stale_busy_state
+test_writes_never_follow_a_planted_link

@@ -124,6 +124,7 @@ Each effective `FM_HOME` contains private operational directories.
 - One-shot Bearings reconcile requests under `state/reconcile-notify/`.
 - Private secondmate config-reread generations with their retry and quarantine state.
 - Per-task steering-inbox records under `state/<id>.inbox/` (`bin/fm-task-inbox-lib.sh`).
+- Private agy clones under `state/agy-clones/<id>/`, per-launch agy settings in `state/<id>.agy-settings.json`, and, with `config/agy-network`, per-task package caches under `state/agy-caches/<id>/` with their read-only shell hooks `state/agy-caches/<id>.bash-env` (`bin/fm-agy-clone-lib.sh`).
 - Parent-owned secondmate pending-reply records under `state/pending-replies/` (`bin/fm-pending-reply-lib.sh`).
 
 `config/` holds local gitignored operating choices, including explicit extension bindings under `config/extensions.d/`.
@@ -133,6 +134,8 @@ Firstmate reads these clones, but changes them only through the narrow guarded a
 Untracked files and directories whose names begin with `scratchpad` are also gitignored, so temporary scratch does not make porcelain-based secondmate sync guards treat a home as dirty.
 
 ### Format and lifecycle references
+
+- `bin/fm-agy-clone-lib.sh` owns the agy task-metadata keys `workspace=agy-clone` and `agy_collected=<sha>`.
 
 - `bin/fm-spawn.sh` owns the base task-metadata fields it emits, while the runtime-backend section below owns backend-specific fields and selector interpretation.
 
@@ -1654,7 +1657,7 @@ muse also needs a worker-reachable credential before spawning, and the portable 
 gemini is likewise refused for secondmates because it has no primary supervision protocol; [its adapter reference](../.agents/skills/harness-adapters/references/harness/gemini.md) owns the credential precondition, canonical-launch wiring, and raw-launch limitations.
 rovo is likewise verified for crewmate and scout launches ONLY, refused for a secondmate for the same reason - no turn-end hook and no primary supervision protocol; [`docs/verification/rovo.md`](verification/rovo.md) owns that evidence, including the OAuth token's silent background refresh from a stored refresh token and both tmux and herdr pane liveness (herdr placement is verified live, with a Herdr-side agent-detection gap left open for recovery classification).
 
-An agy secondmate or primary runs the tracked project-scope `.agents/hooks.json` in its own home, and `bin/fm-spawn.sh` pre-registers a secondmate home in agy's workspace trust store through `bin/fm-agy-trust.sh`; [`docs/supervision-protocols/agy.md`](supervision-protocols/agy.md) owns its supervision protocol and [`docs/verification/agy.md`](verification/agy.md) owns the evidence.
+An agy secondmate or primary runs the tracked project-scope `.agents/hooks.json` in its own home, and `bin/fm-spawn.sh` pre-registers a secondmate home, or a ship or scout's private clone, in agy's workspace trust store through `bin/fm-agy-trust.sh`; [`docs/supervision-protocols/agy.md`](supervision-protocols/agy.md) owns its supervision protocol and [`docs/verification/agy.md`](verification/agy.md) owns the evidence.
 Create the empty, home-local `config/agy-async` file to opt an agy primary or persistent secondmate home into the detached background rewaker (`bin/fm-agy-rewake.sh`) so the CLI returns to its idle composer between turns instead of holding the synchronous Stop-hook park.
 The feature is off when `config/agy-async` is absent, is not inherited by secondmate homes, and removing the file returns the next cycle to the default synchronous Stop-hook park.
 
@@ -1856,6 +1859,43 @@ Any other content, an unreadable or non-regular file, or a dangling symlink refu
 Changes take effect at the next launch without a restart.
 The file is not inherited into secondmate homes; configure it separately in each home that should also restrict its own Codex workers.
 `backend=t3code` always runs Codex at T3's `full-access`, so it refuses `restricted` before mutation; [`t3code-backend.md`](t3code-backend.md#active-limits) owns that backend limit.
+
+## agy sandbox (config/agy-bwrap)
+
+Every agy ship or scout runs inside an outer bubblewrap sandbox, and the launch refuses when no bubblewrap on the host can create it; `bin/fm-agy-clone-lib.sh` owns the sandbox and why it is needed.
+The sandbox hides the home directory, apart from the tool folders on `PATH`, the `config/agy-network` read paths, and agy's own folders, and it hides the session bus and the user's runtime sockets.
+agy therefore signs in only from its file token, so the first agy launch on a host refuses with the command that writes it: run `FM_HOME=<home> bin/fm-agy-clone.sh signin` once, in a terminal, and sign in when agy asks.
+The optional local, gitignored `config/agy-bwrap` names one absolute bubblewrap path, and then only that path is tried.
+Without the file, the launch tries the stable Codex path `~/.codex/packages/standalone/current/codex-resources/bwrap` first and then every `bwrap` on `PATH`.
+Ubuntu's restriction on unprivileged user namespaces makes a stock `/usr/bin/bwrap` fail the probe, while the Codex copy passes under the `codex-bwrap` AppArmor profile, which matches any `*/codex-resources/bwrap` path and so survives Codex updates.
+Comment and blank lines are ignored; any other content than one absolute path refuses the launch.
+The namespace probe runs on every launch and relaunch, so a change takes effect at the next launch without a restart.
+`bin/fm-agy-clone.sh bwrap` prints the path a launch would use now, or each candidate and why it failed.
+The file is not inherited into secondmate homes.
+
+## agy network (config/agy-network)
+
+agy's own auto-mode shell sandbox runs each command with no network and with the home directory hidden, so a package install there fails and agy retries it outside that sandbox, in the outer sandbox with the full network.
+The optional local, gitignored `config/agy-network` lets those installs run inside agy's sandbox instead, reaching only the hosts it lists.
+Each line is one of:
+
+- `host <domain>` grants the domain and its subdomains through agy's own proxy, as an agy `read_url(<domain>)` rule.
+- `read <absolute-path>` makes a file or folder visible, read-only, inside agy's sandbox, as an agy `read_file(<path>)` rule, and inside the outer sandbox when it is under the hidden home directory; list each tool installed under the home directory, such as `~/.bun/bin`, `~/.local/bin/uv`, or an nvm Node.js version folder.
+
+Comment and blank lines are ignored.
+A wildcard or rule-syntax character (`*`, `?`, brackets, braces, parentheses, a comma, or a backslash), an IP literal, a relative path, `/`, a path with a `.` or `..` part, or any other line refuses the launch with the line named, so a typo never widens the grant.
+An absent file keeps today's behavior: no shell-sandbox network and no package cache.
+
+With the file present, each agy ship or scout also gets a disk-backed package cache at `state/agy-caches/<id>/`, kept across relaunches and removed with the task's clone.
+The outer sandbox names it in the cache variables of bun, npm, uv, pip, NuGet, and the dotnet CLI, and agy's file tool may write it.
+Beside it, `state/agy-caches/<id>.bash-env` is a read-only shell hook named by `BASH_ENV`: agy's sandbox drops `XDG_RUNTIME_DIR`, and .NET 10 then needs a writable `$HOME/.dotnet` for its named locks, so the hook names a private runtime folder inside the cache instead.
+
+A listed host accepts every HTTP method, not only downloads, so list only hosts the projects need.
+`127.0.0.1`, `localhost`, and other IP literals stay unreachable through agy's proxy, and the sandbox still hides credentials, agent sockets, and container sockets.
+The file does not stop agy from retrying a failed command outside its sandbox; it only removes the most common reason to.
+Changes take effect at the next launch or relaunch without a restart.
+The file is not inherited into secondmate homes.
+[`verification/agy.md`](verification/agy.md#shell-sandbox-network-agy-1525) records the evidence and a host list for bun, Node.js, Python with uv, dotnet, and GitHub.
 
 ## Persistent managed-policy failover
 

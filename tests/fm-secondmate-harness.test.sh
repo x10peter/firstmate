@@ -2650,11 +2650,19 @@ test_config_reread_cleanup_runs_after_mixed_delivery_failure() {
   # Fail only the .9999-fail generation's delivery, at the layer that can now
   # fail: the durable inbox enqueue. The staged steer record carries that
   # generation's pointer path in its body, so a content-matching mv wrapper
-  # rejects exactly that one atomic publish and nothing else.
+  # rejects exactly that one atomic publish and nothing else. The publish may
+  # pass options before its source, so the wrapper reads the first operand.
   real_mv=$(command -v mv)
   cat > "$fakebin/mv" <<SH
 #!/usr/bin/env bash
-if [ -f "\${1:-}" ] && grep -q '\.9999-fail' "\${1:-}" 2>/dev/null; then
+src=
+for arg in "\$@"; do
+  case "\$arg" in
+    -*) ;;
+    *) src=\$arg; break ;;
+  esac
+done
+if [ -f "\$src" ] && grep -q '\.9999-fail' "\$src" 2>/dev/null; then
   exit 1
 fi
 exec "$real_mv" "\$@"

@@ -1,18 +1,19 @@
 #!/usr/bin/env bash
-# Pre-register Antigravity CLI's workspace trust for the isolated task worktree
-# a ship/scout spawn is about to launch an agy crewmate into, so the worker
-# reaches its brief in the worktree instead of parking on the folder-trust
-# dialog and running its turn in agy's own scratch directory.
+# Pre-register Antigravity CLI's workspace trust for the private clone a
+# ship/scout spawn is about to launch an agy crewmate into, so the worker
+# reaches its brief in the clone instead of parking on the folder-trust dialog
+# and running its turn in agy's own scratch directory.
 #
-# Usage: fm-agy-trust.sh <worktree> <project>
+# Usage: fm-agy-trust.sh <clone> <state-dir> <task-id>
 #        fm-agy-trust.sh --secondmate-home <home> <id>
-#   <worktree>  the isolated task worktree this spawn launches into
-#   <project>   the primary checkout that worktree belongs to
-#   <home>      the seeded secondmate home a --secondmate launch starts in
-#   <id>        the secondmate's task id, matched against <home>/.fm-secondmate-home
+#   <clone>      the task's private agy clone (bin/fm-agy-clone-lib.sh)
+#   <state-dir>  the home's state directory that holds agy-clones/
+#   <task-id>    the task the clone belongs to
+#   <home>       the seeded secondmate home a --secondmate launch starts in
+#   <id>         the secondmate's task id, matched against <home>/.fm-secondmate-home
 # Prints one line naming what it registered; refuses loudly on anything else.
 #
-# WHY THIS EXISTS. agy 1.2.0 gates a folder it has never seen behind
+# WHY THIS EXISTS. agy gates a folder it has never seen behind
 # "Do you trust the contents of this project?" and no launch flag suppresses
 # it (`agy --help` lists none). Answering appends the folder to the
 # `trustedWorkspaces` array of ${HOME}/.gemini/antigravity-cli/settings.json,
@@ -27,23 +28,21 @@
 # dialog if one renders anyway and never counts a busy turn as ready on a path
 # that was neither pre-registered here nor answered there.
 #
-# THE SCOPE TEST IS THE SAFETY PROPERTY and mirrors bin/fm-claude-trust.sh:
-# <worktree> must be a LINKED git worktree - its own git dir, sharing
-# <project>'s common dir - whose top level is exactly the resolved argument. A
-# primary checkout, a worktree of an unrelated repo, a subdirectory of a
-# worktree, a plain directory, and a home directory are each refused with a
-# non-zero exit, never a warning and never a silent skip. Only the launching
-# user's own store is written, it must be a regular file this uid owns, every
-# unrelated key and entry is preserved, and the replacement is atomic.
+# THE SCOPE TEST IS THE SAFETY PROPERTY. <clone> must resolve to exactly
+# <state-dir>/agy-clones/<task-id>, be a real directory rather than a symlink,
+# and hold a real .git directory. The test is structural only and runs no git:
+# the clone is written by a sandboxed worker, and firstmate never runs git in
+# it. Anything else - a project checkout, a linked worktree, a subdirectory, a
+# home directory - is refused with a non-zero exit, never a warning and never
+# a silent skip. Only the launching user's own store is written, it must be a
+# regular file this uid owns and not a symlink (the sandboxed agy can write its
+# own folder, so a planted link must not redirect this write), every unrelated
+# key and entry is preserved, and the replacement is atomic.
 set -u
-unset CDPATH \
-  GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY GIT_INDEX_FILE \
-  GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_CEILING_DIRECTORIES GIT_NAMESPACE \
-  GIT_DISCOVERY_ACROSS_FILESYSTEM GIT_CONFIG GIT_CONFIG_GLOBAL \
-  GIT_CONFIG_SYSTEM GIT_CONFIG_NOSYSTEM GIT_CONFIG_COUNT
+unset CDPATH
 
 usage() {
-  echo "usage: fm-agy-trust.sh <worktree> <project>" >&2
+  echo "usage: fm-agy-trust.sh <clone> <state-dir> <task-id>" >&2
   echo "       fm-agy-trust.sh --secondmate-home <home> <id>" >&2
   exit 2
 }
@@ -54,19 +53,19 @@ case "${1:-}" in
     MODE=secondmate-home
     WT_ARG=$2
     SUB_ID=$3
-    PROJ_ARG=
     SCOPE_NOUN="secondmate home"
     ;;
   '' | -h | --help)
     usage
     ;;
   *)
-    [ "$#" -eq 2 ] || usage
-    MODE=worktree
+    [ "$#" -eq 3 ] || usage
+    MODE=clone
     WT_ARG=$1
+    STATE_ARG=$2
+    ID_ARG=$3
     SUB_ID=
-    PROJ_ARG=$2
-    SCOPE_NOUN="worktree"
+    SCOPE_NOUN="agy clone"
     ;;
 esac
 
@@ -74,22 +73,24 @@ refuse() { echo "error: refusing to pre-register agy trust: $1" >&2; exit 1; }
 
 real_dir() { (cd -P -- "$1" 2>/dev/null && pwd -P); }
 logical_dir() { (cd -- "$1" 2>/dev/null && pwd -L); }
-real_file() { node -e 'process.stdout.write(require("node:fs").realpathSync(process.argv[1]))' "$1" 2>/dev/null; }
 
-common_dir_of() {
-  local dir=$1 common
-  common=$(git -C "$dir" rev-parse --git-common-dir 2>/dev/null) || return 1
-  (cd -P -- "$dir" && real_dir "$common")
-}
-
+if [ "$MODE" = clone ]; then
+  case "$ID_ARG" in
+    ''|*/*|.|..) refuse "task id '$ID_ARG' is not a plain name" ;;
+  esac
+  STATE_REAL=$(real_dir "$STATE_ARG") || true
+  [ -n "$STATE_REAL" ] || refuse "state directory '$STATE_ARG' is not an accessible directory"
+  WANT="$STATE_REAL/agy-clones/$ID_ARG"
+  [ -d "$WANT" ] && [ ! -L "$WANT" ] || refuse "'$WANT' is not a real directory"
+  [ -d "$WANT/.git" ] && [ ! -L "$WANT/.git" ] || refuse "'$WANT' holds no real .git directory, so it is not an agy clone"
+fi
 WT_REAL=$(real_dir "$WT_ARG") || true
 [ -n "$WT_REAL" ] || refuse "$SCOPE_NOUN '$WT_ARG' is not an accessible directory"
+if [ "$MODE" = clone ]; then
+  [ "$WT_REAL" = "$WANT" ] || refuse "'$WT_ARG' is not task $ID_ARG's agy clone '$WANT'"
+fi
 WT_LOGICAL=$(logical_dir "$WT_ARG") || true
 [ -n "$WT_LOGICAL" ] || WT_LOGICAL=$WT_REAL
-if [ "$MODE" = worktree ]; then
-  PROJ_REAL=$(real_dir "$PROJ_ARG") || true
-  [ -n "$PROJ_REAL" ] || refuse "project '$PROJ_ARG' is not an accessible directory"
-fi
 
 [ -n "${HOME:-}" ] || refuse "HOME is not set, so agy's settings store cannot be located"
 HOME_REAL=$(real_dir "$HOME") || true
@@ -97,24 +98,7 @@ HOME_REAL=$(real_dir "$HOME") || true
 [ "$WT_REAL" != / ] || refuse "'/' is the filesystem root, not a $SCOPE_NOUN"
 [ "$WT_REAL" != "$HOME_REAL" ] || refuse "'$WT_REAL' is the home directory, not a $SCOPE_NOUN"
 
-if [ "$MODE" = worktree ]; then
-  WT_TOP=$(git -C "$WT_REAL" rev-parse --show-toplevel 2>/dev/null) || true
-  [ -n "$WT_TOP" ] || refuse "'$WT_REAL' is not inside a git repository"
-  WT_TOP_REAL=$(real_dir "$WT_TOP") || true
-  [ "$WT_TOP_REAL" = "$WT_REAL" ] || refuse "'$WT_REAL' is not a worktree root (its root is '${WT_TOP_REAL:-unresolvable}')"
-
-  WT_GIT_DIR=$(git -C "$WT_REAL" rev-parse --absolute-git-dir 2>/dev/null) || true
-  [ -n "$WT_GIT_DIR" ] || refuse "'$WT_REAL' has no resolvable git directory"
-  WT_GIT_DIR=$(real_dir "$WT_GIT_DIR") || true
-  [ -n "$WT_GIT_DIR" ] || refuse "'$WT_REAL' has an unresolvable git directory"
-  WT_COMMON=$(common_dir_of "$WT_REAL") || true
-  [ -n "$WT_COMMON" ] || refuse "'$WT_REAL' has no resolvable git common directory"
-  [ "$WT_GIT_DIR" != "$WT_COMMON" ] || refuse "'$WT_REAL' is a primary checkout, not an isolated worktree"
-
-  PROJ_COMMON=$(common_dir_of "$PROJ_REAL") || true
-  [ -n "$PROJ_COMMON" ] || refuse "project '$PROJ_REAL' is not inside a git repository"
-  [ "$WT_COMMON" = "$PROJ_COMMON" ] || refuse "'$WT_REAL' is not a worktree of project '$PROJ_REAL'"
-else
+if [ "$MODE" = secondmate-home ]; then
   [ -n "$SUB_ID" ] || refuse "no secondmate id was supplied, so '$WT_REAL' cannot be matched against its seed marker"
   SUB_MARKER="$WT_REAL/.fm-secondmate-home"
   [ ! -L "$SUB_MARKER" ] || refuse "'$SUB_MARKER' is a symlink; a seeded secondmate home carries the marker as a regular file"
@@ -147,11 +131,7 @@ mkdir -p "$STORE_DIR" 2>/dev/null || true
 STORE_DIR_REAL=$(real_dir "$STORE_DIR") || true
 [ -n "$STORE_DIR_REAL" ] || refuse "agy settings directory '$STORE_DIR' does not exist and could not be created"
 STORE="$STORE_DIR_REAL/settings.json"
-if [ -L "$STORE" ]; then
-  STORE_REAL=$(real_file "$STORE") || true
-  [ -n "$STORE_REAL" ] || refuse "'$STORE' is a symlink whose target cannot be resolved"
-  STORE=$STORE_REAL
-fi
+[ ! -L "$STORE" ] || refuse "'$STORE' is a symlink; agy's store must be a regular file"
 if [ -e "$STORE" ]; then
   [ -f "$STORE" ] || refuse "'$STORE' is not a regular file"
   [ -O "$STORE" ] || refuse "'$STORE' is not owned by this user"
