@@ -18,6 +18,9 @@
 #      never runs Git in it, and removes it once collected.
 #   5. An agy ship's done line is never accepted as delivery: its reason names
 #      collection first, then the relaunch onto a trusted runtime.
+#   6. The sign-in (bin/fm-agy-clone.sh signin) runs only in a terminal, runs
+#      agy inside the same hidden-home sandbox a launch uses, leaves the token
+#      owner-only, and fails with the sign-in command when no token was saved.
 set -u
 
 # shellcheck source=tests/lib.sh
@@ -306,6 +309,95 @@ test_agy_done_line_is_never_delivery() {
   pass "fm-dod-lib: an agy done line names collection, then the trusted relaunch, and is never delivery"
 }
 
+# Sign-in --------------------------------------------------------------------
+
+# make_signin_case <name>: a home whose config/agy-bwrap names a fake bwrap that
+# passes its probe, records every other call's words in $CASE/bwrap.args, and,
+# when FM_FAKE_SIGNIN_WRITE=1, saves a token open to other users the way a
+# careless umask would. Sets CASE, HOME_DIR, USER_HOME, TOKEN.
+make_signin_case() {
+  CASE="$TMP_ROOT/$1"
+  HOME_DIR="$CASE/home"
+  USER_HOME="$CASE/user"
+  TOKEN="$USER_HOME/.gemini/antigravity-cli/antigravity-oauth-token"
+  mkdir -p "$HOME_DIR/config" "$HOME_DIR/state" "$USER_HOME" "$CASE/fakebin"
+  cat > "$CASE/bwrap" <<'SH'
+#!/usr/bin/env bash
+case " $* " in *" /bin/true "*) exit 0 ;; esac
+printf '%s\n' "$@" > "$FM_FAKE_BWRAP_ARGS"
+if [ "${FM_FAKE_SIGNIN_WRITE:-0}" = 1 ]; then
+  printf 'fake-token\n' > "$HOME/.gemini/antigravity-cli/antigravity-oauth-token"
+  chmod 644 "$HOME/.gemini/antigravity-cli/antigravity-oauth-token"
+fi
+exit 130
+SH
+  chmod +x "$CASE/bwrap"
+  printf '%s\n' "$CASE/bwrap" > "$HOME_DIR/config/agy-bwrap"
+  printf '#!/bin/sh\nexit 0\n' > "$CASE/fakebin/agy"
+  chmod +x "$CASE/fakebin/agy"
+}
+
+# run_signin_in_terminal <write-token: 0|1>: runs the sign-in in a pane of a
+# private tmux server, so it has the terminal it requires. Sets SIGNIN_RC and
+# SIGNIN_OUT.
+run_signin_in_terminal() {
+  local sock="fm-agy-signin-$$" i
+  rm -f "$CASE/rc"
+  tmux -L "$sock" -f /dev/null new-session -d -x 250 -y 50 \
+    "env HOME='$USER_HOME' FM_HOME='$HOME_DIR' PATH='$CASE/fakebin:$PATH' FM_FAKE_BWRAP_ARGS='$CASE/bwrap.args' \
+      FM_FAKE_SIGNIN_WRITE=$1 '$COLLECT' signin; echo \$? > '$CASE/rc.tmp'; mv '$CASE/rc.tmp' '$CASE/rc'; sleep 30"
+  for i in $(seq 1 200); do
+    [ -f "$CASE/rc" ] && break
+    sleep 0.05
+  done
+  SIGNIN_OUT=$(tmux -L "$sock" capture-pane -p -J 2>/dev/null)
+  tmux -L "$sock" kill-server 2>/dev/null || true
+  [ -f "$CASE/rc" ] || fail "the sign-in did not finish in its terminal"
+  SIGNIN_RC=$(cat "$CASE/rc")
+}
+
+test_signin_refuses_without_a_terminal() {
+  local out rc
+  make_signin_case signin-noterm
+  rc=0
+  out=$(HOME="$USER_HOME" FM_HOME="$HOME_DIR" PATH="$CASE/fakebin:$PATH" FM_FAKE_BWRAP_ARGS="$CASE/bwrap.args" \
+    "$COLLECT" signin </dev/null 2>&1) || rc=$?
+  [ "$rc" -ne 0 ] || fail "a sign-in without a terminal must be refused"
+  assert_contains "$out" "is interactive; run it in a terminal" "the refusal did not say the sign-in needs a terminal"
+  [ ! -e "$CASE/bwrap.args" ] || fail "a refused sign-in still started agy"
+  [ ! -e "$USER_HOME/.gemini" ] || fail "a refused sign-in still created agy's folders"
+  rc=0; out=$(FM_HOME="$HOME_DIR" "$COLLECT" signin extra 2>&1) || rc=$?
+  [ "$rc" -eq 2 ] || fail "a sign-in with arguments should be a usage error, got $rc"
+  pass "fm-agy-clone.sh signin: refuses without a terminal and takes no arguments"
+}
+
+test_signin_runs_agy_in_the_sandbox_and_leaves_the_token_owner_only() {
+  local args
+  make_signin_case signin-ok
+  run_signin_in_terminal 1
+  [ "$SIGNIN_RC" = 0 ] || fail "a sign-in that saved a token should succeed: $SIGNIN_OUT"
+  assert_contains "$SIGNIN_OUT" "signed in: agy launches can use $TOKEN" "the sign-in did not report the saved token"
+  [ "$(stat -c %a "$TOKEN" 2>/dev/null || stat -f %Lp "$TOKEN")" = 600 ] || fail "the sign-in left the token open to other users"
+  [ "$(stat -c %a "${TOKEN%/*}" 2>/dev/null || stat -f %Lp "${TOKEN%/*}")" = 700 ] || fail "the sign-in left the token folder open to other users"
+  args=$(tr '\n' ' ' < "$CASE/bwrap.args")
+  assert_contains "$args" "--ro-bind / / --dev /dev --proc /proc --bind " "the sign-in did not start from a read-only root"
+  assert_contains "$args" " /tmp --setenv TMPDIR /tmp --setenv GOTMPDIR /tmp/gotmp --tmpfs $USER_HOME " "the sign-in did not hide the home"
+  assert_contains "$args" "--unsetenv DBUS_SESSION_BUS_ADDRESS --unsetenv SSH_AUTH_SOCK" "the sign-in passed the session bus or ssh agent in"
+  assert_contains "$args" "--bind ${TOKEN%/*} ${TOKEN%/*} " "the sign-in did not let agy save its token"
+  assert_contains "$args" "--remount-ro $USER_HOME " "the sign-in left the hidden home writable"
+  assert_contains "$args" "--chdir /tmp/work -- $CASE/fakebin/agy" "the sign-in did not start agy in its private /tmp"
+  pass "fm-agy-clone.sh signin: runs agy in the hidden-home sandbox and leaves its token owner-only"
+}
+
+test_signin_without_a_saved_token_fails_with_the_command() {
+  make_signin_case signin-none
+  run_signin_in_terminal 0
+  [ "$SIGNIN_RC" != 0 ] || fail "a sign-in that saved no token must fail"
+  assert_contains "$SIGNIN_OUT" "agy has no sign-in its sandbox can use" "the failure did not say no token was saved"
+  assert_contains "$SIGNIN_OUT" "fm-agy-clone.sh signin" "the failure did not give the sign-in command"
+  pass "fm-agy-clone.sh signin: a session that saved no token fails and gives the sign-in command again"
+}
+
 # Review and promotion -------------------------------------------------------
 
 test_review_diff_and_promote_never_read_an_agy_clone() {
@@ -337,3 +429,6 @@ test_teardown_removes_a_collected_clone
 test_teardown_refuses_a_record_naming_another_path
 test_agy_done_line_is_never_delivery
 test_review_diff_and_promote_never_read_an_agy_clone
+test_signin_refuses_without_a_terminal
+test_signin_runs_agy_in_the_sandbox_and_leaves_the_token_owner_only
+test_signin_without_a_saved_token_fails_with_the_command

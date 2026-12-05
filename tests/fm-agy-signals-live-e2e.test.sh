@@ -70,10 +70,13 @@ mkdir -p "$LAB/config" "$LAB/inbox" "$LAB/data" "$LAB/tmp" || fail "could not cr
 : > "$LAB/status" || fail "could not create the agy sandbox status file"
 LAB_REAL=$(cd "$LAB" && pwd -P) || fail "could not resolve the agy lab"
 AGY_BWRAP=$(fm_agy_bwrap_resolve "$LAB/config") || fail "no bwrap on this host can create agy's sandbox"
+# The sandbox hides the session bus, so agy signs in only from the token file
+# the staged copy carries.
+SIGNIN_REFUSAL=$(fm_agy_signin_check "$AGY_HOME" "$ROOT") || fail "$SIGNIN_REFUSAL"
 SETTINGS="$LAB_REAL/agy-settings.json"
 fm_agy_settings_write "$SETTINGS" "$AGY_HOME" "$WORKSPACE/.git" "$LAB_REAL/status" "$LAB_REAL/inbox" "$LAB_REAL/data" \
   || fail "could not write the agy sandbox settings"
-WRAP=$(fm_agy_wrap_words "$AGY_BWRAP" "$WORKSPACE" "$LAB_REAL/status" "$LAB_REAL/inbox" "$LAB_REAL/data" "$LAB_REAL/tmp" "$AGY_HOME" "$SETTINGS") \
+WRAP=$(fm_agy_wrap_words "$AGY_BWRAP" "$AGY_BIN" "$WORKSPACE" "$LAB_REAL/status" "$LAB_REAL/inbox" "$LAB_REAL/data" "$LAB_REAL/tmp" "$AGY_HOME" "$SETTINGS") \
   || fail "could not build the agy sandbox wrap"
 
 "$REAL_TMUX" -L "$SOCKET" new-session -d -s "$SESSION" -n control -c "$WORKSPACE" \

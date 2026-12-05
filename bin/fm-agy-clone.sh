@@ -5,6 +5,13 @@
 #   fm-agy-clone.sh bwrap
 #       Resolve and probe the bubblewrap an agy launch would use now, and
 #       print it, or print each candidate and why it failed (exit 1).
+#   fm-agy-clone.sh signin
+#       Run agy interactively, in a terminal, inside the same sandbox an agy
+#       launch uses (no session bus, the home hidden), so its sign-in is saved
+#       to the token file a launch needs instead of the desktop keyring. Sign
+#       in when agy asks, then quit agy. Makes agy's token folder private
+#       (mode 700) first and its token file private (mode 600) after, then
+#       checks the token as a launch does (exit 1 when it is still missing).
 #   fm-agy-clone.sh collect <task-id> [<sha>]
 #       Copy the head an agy ship's done line names into its project and
 #       record it, then remove the clone. <sha>, when given, must equal that
@@ -70,6 +77,37 @@ case "$cmd" in
     [ "$#" -eq 0 ] || { usage >&2; exit 2; }
     fm_agy_bwrap_resolve "$CONFIG"
     exit
+    ;;
+  signin)
+    [ "$#" -eq 0 ] || { usage >&2; exit 2; }
+    [ -t 0 ] && [ -t 1 ] || {
+      echo "error: fm-agy-clone.sh signin is interactive; run it in a terminal" >&2
+      exit 1
+    }
+    SIGNIN_HOME=${HOME:?HOME is not set}
+    SIGNIN_BWRAP=$(fm_agy_bwrap_resolve "$CONFIG") || {
+      echo "error: refusing to run agy's sign-in without its sandbox" >&2
+      exit 1
+    }
+    SIGNIN_AGY=$(command -v agy) || {
+      echo "error: agy executable not found on PATH; install Antigravity CLI first" >&2
+      exit 1
+    }
+    SIGNIN_TOKEN=$(fm_agy_token_path "$SIGNIN_HOME")
+    mkdir -p "${SIGNIN_TOKEN%/*}" && chmod 700 "${SIGNIN_TOKEN%/*}" || exit 1
+    SIGNIN_DIR=$(mktemp -d "${TMPDIR:-/tmp}/fm-agy-signin.XXXXXX") || exit 1
+    trap 'rm -rf -- "$SIGNIN_DIR"' EXIT
+    mkdir -p "$SIGNIN_DIR/tmp/work" || exit 1
+    fm_agy_fence_words "$SIGNIN_BWRAP" "$SIGNIN_HOME" "$SIGNIN_DIR/tmp" "$SIGNIN_AGY" || exit 1
+    echo "Starting agy in its sandbox. Sign in when it asks, then quit agy (Ctrl-C twice)."
+    "${FM_AGY_FENCE[@]}" "${FM_AGY_FENCE_SEAL[@]}" --chdir /tmp/work -- "$SIGNIN_AGY" || true
+    [ -f "$SIGNIN_TOKEN" ] && [ ! -L "$SIGNIN_TOKEN" ] && chmod 600 "$SIGNIN_TOKEN"
+    if SIGNIN_REFUSAL=$(fm_agy_signin_check "$SIGNIN_HOME" "$FM_HOME"); then
+      echo "signed in: agy launches can use $SIGNIN_TOKEN"
+      exit 0
+    fi
+    echo "error: $SIGNIN_REFUSAL" >&2
+    exit 1
     ;;
   collect) ;;
   *) usage >&2; exit 2 ;;

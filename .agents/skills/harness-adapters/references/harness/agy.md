@@ -26,7 +26,8 @@ Verified as a CREWMATE and SCOUT adapter only; `../../../../../bin/fm-spawn.sh` 
 ## Workspace and delivery
 
 An agy ship or scout never works in a pool worktree: it gets a private clone at `state/agy-clones/<id>`, and `../../../../../bin/fm-agy-clone-lib.sh` owns the clone form, the sandbox, and why each part is needed.
-The sandbox leaves the worker writable access only to its clone (Git included), its status file, its steering inbox, and its data folder; the project, other workers' copies, the home folder, and other firstmate records are read-only, and agy's own auto-mode shell has no network unless the optional `config/agy-network` lists hosts for it (`../../../../../docs/configuration.md` owns the file).
+The sandbox leaves the worker writable access only to its clone (Git included), its status file, its steering inbox, and its data folder; the project, other workers' copies, and other firstmate records are read-only, and agy's own auto-mode shell has no network unless the optional `config/agy-network` lists hosts for it (`../../../../../docs/configuration.md` owns the file).
+The home folder is hidden: the worker sees only the tool folders on its PATH, the `config/agy-network` read paths, and agy's own folders there, and it reaches no session bus, keyring, or ssh or gpg agent.
 Each launch and relaunch resolves and probes bubblewrap afresh and refuses with every candidate named when none passes; `../../../../../bin/fm-agy-clone.sh bwrap` shows the current verdict.
 agy never delivers: its definition of done is commits on its task branch in the clone plus a done line naming `head=<full sha>`, and it never pushes, opens a PR, or runs no-mistakes.
 An agy scout finishes on agy with its report, so its clone holds nothing to collect and it cannot become a ship in place.
@@ -51,8 +52,10 @@ Never steer into a pane still showing the dialog; a spawn that reported success 
 
 ## Credential precondition
 
-A verified agy worker ran under a signed-in Google account with no key export and no dialog.
-The unauthenticated failure mode was not observed, so treat any auth prompt or refusal as a credential blocker under `../../../../../AGENTS.md` section 9, fix the environment, and retire the endpoint rather than typing into it.
+The sandbox hides the session keyring, so agy signs in only from its file token at `~/.gemini/antigravity-cli/antigravity-oauth-token`, and a launch or relaunch onto agy refuses with the sign-in command, before anything is created or stopped, until that token exists and only its owner can open it.
+The token is a credential only the captain can create: relay the refusal's command, `FM_HOME=<home> bin/fm-agy-clone.sh signin`, for the captain to run once in a terminal, and never run it for them.
+agy renews the token in place, because its folder stays writable in the sandbox.
+Treat any other auth prompt or refusal in a running pane as a credential blocker under `../../../../../AGENTS.md` section 9, fix the environment, and retire the endpoint rather than typing into it.
 
 ## Detection
 

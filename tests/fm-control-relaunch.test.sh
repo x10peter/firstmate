@@ -3101,6 +3101,21 @@ test_collected_agy_ship_switches_to_a_trusted_runtime_in_a_pool_worktree() {
   pass "fm-control relaunch: a collected agy ship continues on a trusted runtime in a pool worktree, with the sandbox inbox quarantined"
 }
 
+test_agy_relaunch_without_a_usable_sign_in_refuses_before_the_agent_is_stopped() {
+  local dir token
+  dir=$(new_case agy-no-signin ag8)
+  add_agy_task "$dir" ag8 ship none present
+  expect_agy_relaunch_refused "$dir" ag8 "agy has no sign-in its sandbox can use"
+  expect_agy_relaunch_refused "$dir" ag8 "fm-agy-clone.sh signin"
+  token="$dir/user-home/.gemini/antigravity-cli/antigravity-oauth-token"
+  mkdir -p "${token%/*}"
+  chmod 700 "${token%/*}"
+  printf 'fake-token\n' > "$token"
+  chmod 644 "$token"
+  expect_agy_relaunch_refused "$dir" ag8 "is open to other users; run: chmod 700"
+  pass "fm-control relaunch: an agy relaunch without a usable sign-in token refuses before the running agent is stopped"
+}
+
 test_agy_relaunch_rules_refuse_before_the_agent_is_stopped() {
   local dir sha
   sha=$(printf '%040d' 3)
@@ -3220,4 +3235,5 @@ test_relaunch_reverifies_an_already_in_flight_item_instead_of_rewriting_it
 test_relaunch_moves_a_drifted_item_back_in_flight
 test_away_branch_relaunch_accepts_existing_dispatchable_items
 test_agy_relaunch_rules_refuse_before_the_agent_is_stopped
+test_agy_relaunch_without_a_usable_sign_in_refuses_before_the_agent_is_stopped
 test_collected_agy_ship_switches_to_a_trusted_runtime_in_a_pool_worktree

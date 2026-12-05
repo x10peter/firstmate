@@ -3065,6 +3065,12 @@ if [ "$HARNESS" = agy ] && [ "$KIND" != secondmate ]; then
     echo "error: refusing to launch agy for task $ID without its sandbox" >&2
     exit 1
   }
+  # The sandbox hides the session bus and its keyring, so agy signs in only
+  # from its token file; without one it would park on a sign-in prompt.
+  agy_refusal=$(fm_agy_signin_check "$HOME" "$FM_HOME") || {
+    echo "error: refusing to launch agy for task $ID: $agy_refusal" >&2
+    exit 1
+  }
   # The opt-in shell-sandbox network grants, read before anything is created
   # so an invalid file refuses the launch with its line named.
   AGY_NETWORK_RULES=$(fm_agy_network_rules "$CONFIG") || {
@@ -7274,7 +7280,7 @@ agy)
   fi
   fm_agy_settings_write "$AGY_SETTINGS" "$HOME" "${agy_rule_args[@]+"${agy_rule_args[@]}"}" \
     "${agy_settings_allow[@]}" || exit 1
-  AGY_WRAP=$(fm_agy_wrap_words "$AGY_BWRAP" "$(real_path_or_raw "$WT")" "$AGY_STATUS" "$AGY_INBOX" \
+  AGY_WRAP=$(fm_agy_wrap_words "${agy_rule_args[@]+"${agy_rule_args[@]}"}" "$AGY_BWRAP" "$AGY_BIN" "$(real_path_or_raw "$WT")" "$AGY_STATUS" "$AGY_INBOX" \
     "$AGY_DATA_REAL" "$TASK_TMP" "$HOME" "$AGY_SETTINGS" "$AGY_CACHE") || {
     echo "error: could not build task $ID's agy sandbox command" >&2
     exit 1

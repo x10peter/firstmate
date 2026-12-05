@@ -18,16 +18,31 @@
 #
 # THE SANDBOX. agy 1.5.17's file tool runs outside its own shell sandbox, and
 # its settings file cannot express "nothing else is writable", so agy runs
-# inside an outer bubblewrap namespace (fm_agy_wrap_words):
+# inside an outer bubblewrap namespace (fm_agy_fence_words, fm_agy_wrap_words):
 #   - / read-only, a fresh /dev and /proc, and its own PID namespace, so no
 #     process it starts outlives the launch;
+#   - the home hidden by default: an empty tmpfs, with only the PATH folders
+#     under it, the config/agy-network read paths, agy's executable, agy's own
+#     folders, and the task's paths bound back, so the home's credentials and
+#     secrets (ssh keys, Git and gh config, tokens) are not there to read;
+#   - the user's runtime folder an empty tmpfs and the session-bus and ssh
+#     agent variables unset, so the session bus, the keyring, and the other
+#     user sockets are not reachable by path;
 #   - the per-task temp root bound on /tmp;
 #   - read-write only for the clone, the task's status file, steering inbox,
-#     and data folder, and agy's own three folders (its trust store, auth, and
-#     cache), which the settings file's deny rules keep the model from writing;
+#     and data folder, and agy's own three folders (its sign-in token, trust
+#     store, and cache), which the settings file's deny rules keep the model
+#     from writing;
 #   - the firstmate-owned instruction files inside the data folder and the
 #     settings file read-only, each bound at its own path;
 #   - the network left shared, because agy reaches its model through it.
+# The fence applies to every command agy runs, including one agy's auto mode
+# re-runs outside its own shell sandbox. With no session bus, agy keeps its
+# sign-in in a token file (fm_agy_token_path), not the desktop keyring; a launch
+# refuses until that file exists (fm_agy_signin_check), and
+# `fm-agy-clone.sh signin` writes it from the same fence. Inside the fence the
+# token is as readable as agy's own folders, so a command agy runs can read
+# agy's sign-in, but no other secret of the home.
 # The settings file (fm_agy_settings_write) grants the file tool the four task
 # paths, denies agy's own folders, and sets allowNonWorkspaceAccess so an
 # outside write meets the kernel's read-only mount instead of parking the
@@ -45,7 +60,7 @@
 # inside the sandbox. With the file present, the task also gets a disk-backed
 # package cache (fm_agy_cache_path), bound read-write here, granted to the file
 # tool, and named by the cache variables fm_agy_wrap_words sets, so a tool's
-# default cache under the read-only home is never needed. agy's sandbox drops
+# default cache under the hidden home is never needed. agy's sandbox drops
 # XDG_RUNTIME_DIR and makes the folder it named read-only, and .NET 10 then
 # wants a writable $HOME/.dotnet for its named locks, so the cache also gets a
 # shell hook (fm_agy_cache_env_path, named by BASH_ENV) that points
@@ -81,7 +96,7 @@ _FM_AGY_CLONE_LIB_DIR=$(d=${BASH_SOURCE[0]%/*}; [ "$d" != "${BASH_SOURCE[0]}" ] 
 # shellcheck source=bin/fm-timeout-lib.sh
 . "$_FM_AGY_CLONE_LIB_DIR/fm-timeout-lib.sh"
 
-FM_AGY_WORKSPACE=agy-clone
+FM_AGY_WORKSPACE='agy-clone'
 FM_AGY_BWRAP_PROBE_SECS=${FM_AGY_BWRAP_PROBE_SECS:-10}
 
 fm_agy_clone_root() {  # <state>
@@ -224,7 +239,7 @@ fm_agy_status_done_head() {  # <status-file>
 fm_agy_bwrap_probe() {  # <bwrap>
   [ -x "$1" ] || return 1
   fm_run_timed "$FM_AGY_BWRAP_PROBE_SECS" "$1" --die-with-parent --unshare-pid \
-    --ro-bind / / --dev /dev --proc /proc --tmpfs /tmp -- /bin/true \
+    --ro-bind / / --dev /dev --proc /proc --tmpfs /tmp --unsetenv FM_AGY_BWRAP_PROBE -- /bin/true \
     </dev/null >/dev/null 2>&1
 }
 
@@ -321,19 +336,156 @@ _fm_agy_quote() {
   printf "'%s'" "${1//\'/\'\\\'\'}"
 }
 
+_fm_agy_mode() {  # <path>
+  stat -c '%a' "$1" 2>/dev/null || stat -f '%Lp' "$1" 2>/dev/null
+}
+
+fm_agy_token_path() {  # <home>
+  printf '%s/.gemini/antigravity-cli/antigravity-oauth-token' "${1%/}"
+}
+
+# Succeeds silently when agy's file token (fm_agy_token_path) is a non-empty
+# regular file that only its owner can open, in a folder only its owner can
+# open. Otherwise prints the one-line reason, with the command that fixes it,
+# and returns 1. The outer sandbox hides the session bus, so agy has no
+# keyring there and signs in only from this file, which
+# `fm-agy-clone.sh signin` writes.
+fm_agy_signin_check() {  # <home> <fm-home>
+  local token dir tmode dmode signin
+  token=$(fm_agy_token_path "$1")
+  dir=${token%/*}
+  signin="FM_HOME=$(printf '%q' "$2") $(printf '%q' "$_FM_AGY_CLONE_LIB_DIR/fm-agy-clone.sh") signin"
+  if [ -L "$token" ] || [ ! -f "$token" ] || [ ! -s "$token" ]; then
+    printf 'agy has no sign-in its sandbox can use (%s is missing); sign in once, in a terminal, with: %s\n' "$token" "$signin"
+    return 1
+  fi
+  tmode=$(_fm_agy_mode "$token") && dmode=$(_fm_agy_mode "$dir") && [ -n "$tmode" ] && [ -n "$dmode" ] || {
+    printf 'could not read the permissions of agy'"'"'s sign-in token %s\n' "$token"
+    return 1
+  }
+  if [ -L "$dir" ] || (( 8#$tmode & 8#077 )) || (( 8#$dmode & 8#077 )); then
+    printf 'agy'"'"'s sign-in token %s (mode %s) or its folder (mode %s) is open to other users; run: chmod 700 %q && chmod 600 %q\n' \
+      "$token" "$tmode" "$dmode" "$dir" "$token"
+    return 1
+  fi
+}
+
+# Fills the array FM_AGY_FENCE with the bwrap words every agy launch shares,
+# the fenced sign-in included. Deny by default: the home is an empty tmpfs and
+# only these come back, each at its own path:
+#   - read-only: every directory on PATH under the home (so bun, uv, Node.js,
+#     and the other tools a worker runs stay on PATH), each existing
+#     <read-path> under the home (the config/agy-network read paths, so what
+#     agy's shell sandbox is shown is there to show), agy's executable when it
+#     lives under the home, and agy's read-only config folder;
+#   - read-write: agy's three own folders (its sign-in token, trust store, and
+#     cache).
+# The user's runtime folder (/run/user/<uid>, and XDG_RUNTIME_DIR when it
+# names another folder) becomes an empty tmpfs, and DBUS_SESSION_BUS_ADDRESS
+# and SSH_AUTH_SOCK are unset, so no session bus, keyring, ssh or gpg agent,
+# or other user socket is reachable by path. <task-tmp> is bound on /tmp
+# first, so a home under /tmp (a lab) is hidden inside it, not unmasked by it.
+# FM_AGY_FENCE_SEAL holds the words that remount those tmpfs folders
+# read-only; a caller appends them after its last bind, so the hidden home
+# stays as unwritable as it was under the read-only root and a write there
+# fails instead of vanishing at exit.
+fm_agy_fence_words() {  # <bwrap> <home> <task-tmp> <agy-bin> [<read-path>]...
+  local bwrap=$1 home=${2%/} tmp=$3 agy=$4 path run
+  local -a parts tools=()
+  shift 4
+  FM_AGY_FENCE=()
+  FM_AGY_FENCE_SEAL=()
+  case "$home" in
+    /*) ;;
+    *) echo "error: agy sandbox home '$2' is not an absolute path; refusing to launch" >&2; return 1 ;;
+  esac
+  [ -n "$home" ] && [ -d "$home" ] && [[ "$home/" != */../* && "$home/" != */./* ]] || {
+    echo "error: agy sandbox home '$2' is not a real directory other than /; refusing to launch" >&2
+    return 1
+  }
+  [ -d "$tmp" ] && [ ! -L "$tmp" ] || {
+    echo "error: agy sandbox bind '$tmp' is not a real directory; refusing to launch" >&2
+    return 1
+  }
+  mkdir -p "$tmp/gotmp" "$home/.gemini/antigravity-cli" "$home/.config/antigravity" "$home/.cache/antigravity" || return 1
+  FM_AGY_FENCE=("$bwrap" --die-with-parent --unshare-pid
+    --ro-bind / / --dev /dev --proc /proc
+    --bind "$tmp" /tmp --setenv TMPDIR /tmp --setenv GOTMPDIR /tmp/gotmp
+    --tmpfs "$home")
+  FM_AGY_FENCE_SEAL=(--remount-ro "$home")
+  run=/run/user/$(id -u)
+  if [ -d "$run" ]; then
+    FM_AGY_FENCE+=(--tmpfs "$run")
+    FM_AGY_FENCE_SEAL+=(--remount-ro "$run")
+  fi
+  path=${XDG_RUNTIME_DIR:-}
+  path=${path%/}
+  case "$path" in
+    /?*)
+      if [ "$path" != "$run" ] && [ -d "$path" ]; then
+        FM_AGY_FENCE+=(--tmpfs "$path")
+        FM_AGY_FENCE_SEAL+=(--remount-ro "$path")
+      fi
+      ;;
+  esac
+  FM_AGY_FENCE+=(--unsetenv DBUS_SESSION_BUS_ADDRESS --unsetenv SSH_AUTH_SOCK)
+  IFS=: read -r -a parts <<<"${PATH:-}"
+  for path in "${parts[@]}"; do
+    path=${path%/}
+    case "$path" in
+      "$home"/?*) ;;
+      *) continue ;;
+    esac
+    [[ "$path/" != */../* && "$path/" != */./* ]] && [ -d "$path" ] && tools+=("$path")
+  done
+  for path in "$@"; do
+    path=${path%/}
+    case "$path" in
+      "$home"/?*) ;;
+      *) continue ;;
+    esac
+    [[ "$path/" != */../* && "$path/" != */./* ]] && [ -e "$path" ] && tools+=("$path")
+  done
+  if [ "${#tools[@]}" -gt 0 ]; then
+    while IFS= read -r path; do
+      FM_AGY_FENCE+=(--ro-bind "$path" "$path")
+    done < <(printf '%s\n' "${tools[@]}" | sort -u)
+  fi
+  case "$agy" in
+    "$home"/?*) [ -f "$agy" ] && FM_AGY_FENCE+=(--ro-bind "$agy" "$agy") ;;
+  esac
+  [ -d "$home/.gemini/config" ] && FM_AGY_FENCE+=(--ro-bind "$home/.gemini/config" "$home/.gemini/config")
+  for path in "$home/.gemini/antigravity-cli" "$home/.config/antigravity" "$home/.cache/antigravity"; do
+    FM_AGY_FENCE+=(--bind "$path" "$path")
+  done
+}
+
 # Prints the shell-quoted bwrap words that prefix the agy command, ending in
-# "-- ". Every bind source must already exist; agy's own folders are created
-# when absent. The data folder's firstmate-owned instruction files that exist
-# are bound read-only over the writable data folder, so the worker can neither
-# edit nor replace what a relaunch re-renders its brief from. The settings file
-# is bound read-only at its own path, so agy can read it even when it lives
-# under /tmp, which the private task /tmp replaces. A non-empty <cache-dir>
-# (prepared by fm_agy_cache_prepare) is bound read-write and named by every
-# package tool's cache variable, a private runtime folder, and BASH_ENV for its
-# hook, so installs never need the read-only home.
-fm_agy_wrap_words() {  # <bwrap> <clone> <status> <inbox> <data-dir> <task-tmp> <home> <settings> [<cache-dir>]
-  local bwrap=$1 clone=$2 status=$3 inbox=$4 data=$5 tmp=$6 home=$7 settings=$8 cache=${9:-} path f
-  local -a words
+# "-- ": the shared fence (fm_agy_fence_words) plus the task's own paths. Every
+# bind source must already exist. The data folder's firstmate-owned
+# instruction files that exist are bound read-only over the writable data
+# folder, so the worker can neither edit nor replace what a relaunch
+# re-renders its brief from. The settings file is bound read-only at its own
+# path, so agy can read it even when it lives under /tmp, which the private
+# task /tmp replaces. Each --rule is one fm_agy_network_rules line, the same
+# list fm_agy_settings_write takes; each read_file(<path>) rule's path is
+# shown read-only. A non-empty <cache-dir> (prepared by fm_agy_cache_prepare)
+# is bound read-write, its hook read-only, and the cache is named by every
+# package tool's cache variable, a private runtime folder, and BASH_ENV for
+# its hook, so installs never need the hidden home. The home's Git identity,
+# when it has one, is passed as the GIT_AUTHOR_* and GIT_COMMITTER_*
+# variables, because the hidden home hides the Git config that names it.
+fm_agy_wrap_words() {  # [--rule <rule>]... <bwrap> <agy-bin> <clone> <status> <inbox> <data-dir> <task-tmp> <home> <settings> [<cache-dir>]
+  local -a reads=() words
+  local bwrap agy clone status inbox data tmp home settings cache path f name email
+  while [ "${1:-}" = --rule ]; do
+    [ "$#" -ge 2 ] || { echo "error: fm_agy_wrap_words: --rule needs a value" >&2; return 1; }
+    case "$2" in
+      'read_file('*')') path=${2#read_file(}; reads+=("${path%)}") ;;
+    esac
+    shift 2
+  done
+  bwrap=$1 agy=$2 clone=$3 status=$4 inbox=$5 data=$6 tmp=$7 home=$8 settings=$9 cache=${10:-}
   for path in "$clone" "$inbox" "$data" "$tmp" ${cache:+"$cache"}; do
     [ -d "$path" ] && [ ! -L "$path" ] || {
       echo "error: agy sandbox bind '$path' is not a real directory; refusing to launch" >&2
@@ -353,10 +505,8 @@ fm_agy_wrap_words() {  # <bwrap> <clone> <status> <inbox> <data-dir> <task-tmp> 
       return 1
     }
   fi
-  mkdir -p "$tmp/gotmp" "$home/.gemini/antigravity-cli" "$home/.config/antigravity" "$home/.cache/antigravity" || return 1
-  words=("$bwrap" --die-with-parent --unshare-pid
-    --ro-bind / / --dev /dev --proc /proc
-    --bind "$tmp" /tmp --setenv TMPDIR /tmp --setenv GOTMPDIR /tmp/gotmp
+  fm_agy_fence_words "$bwrap" "$home" "$tmp" "$agy" ${reads[@]+"${reads[@]}"} || return 1
+  words=("${FM_AGY_FENCE[@]}"
     --bind "$clone" "$clone"
     --bind "$status" "$status"
     --bind "$inbox" "$inbox"
@@ -365,12 +515,11 @@ fm_agy_wrap_words() {  # <bwrap> <clone> <status> <inbox> <data-dir> <task-tmp> 
   for f in brief.md launch-brief.md ship-instructions.md; do
     [ -f "$data/$f" ] && [ ! -L "$data/$f" ] && words+=(--ro-bind "$data/$f" "$data/$f")
   done
-  for path in "$home/.gemini/antigravity-cli" "$home/.config/antigravity" "$home/.cache/antigravity"; do
-    words+=(--bind "$path" "$path")
-  done
   if [ -n "$cache" ]; then
+    path=$(fm_agy_cache_env_path "$cache")
     words+=(--bind "$cache" "$cache"
-      --setenv BASH_ENV "$(fm_agy_cache_env_path "$cache")"
+      --ro-bind "$path" "$path"
+      --setenv BASH_ENV "$path"
       --setenv BUN_INSTALL_CACHE_DIR "$cache/bun"
       --setenv npm_config_cache "$cache/npm"
       --setenv UV_CACHE_DIR "$cache/uv"
@@ -385,7 +534,11 @@ fm_agy_wrap_words() {  # <bwrap> <clone> <status> <inbox> <data-dir> <task-tmp> 
       --setenv DOTNET_CLI_TELEMETRY_OPTOUT 1
       --setenv XDG_RUNTIME_DIR "$cache/xdg-runtime")
   fi
-  words+=(--chdir "$clone" --)
+  name=$(cd / && HOME=$home git config --global --get user.name 2>/dev/null) || name=
+  email=$(cd / && HOME=$home git config --global --get user.email 2>/dev/null) || email=
+  [ -n "$name" ] && words+=(--setenv GIT_AUTHOR_NAME "$name" --setenv GIT_COMMITTER_NAME "$name")
+  [ -n "$email" ] && words+=(--setenv GIT_AUTHOR_EMAIL "$email" --setenv GIT_COMMITTER_EMAIL "$email")
+  words+=("${FM_AGY_FENCE_SEAL[@]}" --chdir "$clone" --)
   for f in "${words[@]}"; do
     _fm_agy_quote "$f"
     printf ' '

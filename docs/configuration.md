@@ -1396,6 +1396,8 @@ The file is not inherited into secondmate homes; configure it separately in each
 ## agy sandbox (config/agy-bwrap)
 
 Every agy ship or scout runs inside an outer bubblewrap sandbox, and the launch refuses when no bubblewrap on the host can create it; `bin/fm-agy-clone-lib.sh` owns the sandbox and why it is needed.
+The sandbox hides the home directory, apart from the tool folders on `PATH`, the `config/agy-network` read paths, and agy's own folders, and it hides the session bus and the user's runtime sockets.
+agy therefore signs in only from its file token, so the first agy launch on a host refuses with the command that writes it: run `FM_HOME=<home> bin/fm-agy-clone.sh signin` once, in a terminal, and sign in when agy asks.
 The optional local, gitignored `config/agy-bwrap` names one absolute bubblewrap path, and then only that path is tried.
 Without the file, the launch tries the stable Codex path `~/.codex/packages/standalone/current/codex-resources/bwrap` first and then every `bwrap` on `PATH`.
 Ubuntu's restriction on unprivileged user namespaces makes a stock `/usr/bin/bwrap` fail the probe, while the Codex copy passes under the `codex-bwrap` AppArmor profile, which matches any `*/codex-resources/bwrap` path and so survives Codex updates.
@@ -1411,7 +1413,7 @@ The optional local, gitignored `config/agy-network` lets those installs run insi
 Each line is one of:
 
 - `host <domain>` grants the domain and its subdomains through agy's own proxy, as an agy `read_url(<domain>)` rule.
-- `read <absolute-path>` makes a file or folder visible, read-only, inside agy's sandbox, as an agy `read_file(<path>)` rule; list each tool installed under the home directory, such as `~/.bun/bin`, `~/.local/bin/uv`, or an nvm Node.js version folder.
+- `read <absolute-path>` makes a file or folder visible, read-only, inside agy's sandbox, as an agy `read_file(<path>)` rule, and inside the outer sandbox when it is under the hidden home directory; list each tool installed under the home directory, such as `~/.bun/bin`, `~/.local/bin/uv`, or an nvm Node.js version folder.
 
 Comment and blank lines are ignored.
 A wildcard or rule-syntax character (`*`, `?`, brackets, braces, parentheses, a comma, or a backslash), an IP literal, a relative path, `/`, a path with a `.` or `..` part, or any other line refuses the launch with the line named, so a typo never widens the grant.

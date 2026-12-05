@@ -267,9 +267,40 @@ read /home/linux/.nvm/versions/node/v24.21.0
 
 Asked only to install each project's dependencies with bun, `uv sync`, and `dotnet restore <solution>.sln`, and to clone a GitHub repository, the worker ran `bun install --cwd ...` twice, `uv sync --directory ...`, `dotnet restore .../<solution>.sln`, and `git clone https://github.com/octocat/Hello-World ...`; all five exited 0, and its transcript held no `BypassSandbox: true` call and no sandbox error.
 
+## Hidden home and fenced sign-in (agy 1.5.25)
+
+Checked on 2026-12-05 on the same host with agy 1.5.25 and the `config/agy-network` above.
+The outer sandbox now mounts an empty tmpfs on the home folder and on `/run/user/<uid>`, unsets `DBUS_SESSION_BUS_ADDRESS` and `SSH_AUTH_SOCK`, and binds back only the PATH tools, the `read` paths, agy's own folders, and the task's paths.
+With no session bus agy signs in from its token file, so the owner signed in once through the fence:
+
+```
+$ FM_HOME=<home> bin/fm-agy-clone.sh signin
+signed in: agy launches can use <home folder>/.gemini/antigravity-cli/antigravity-oauth-token
+```
+
+The token was mode 600 in a mode 700 folder afterwards, checked by mode only.
+A launch built with the same lib calls `bin/fm-spawn.sh` makes then ran under the real home in a private tmux server.
+agy showed its signed-in banner with no sign-in prompt, and its worker ran one probe in agy's shell sandbox and one with `BypassSandbox`, which runs inside the outer sandbox only:
+
+| Probe | In agy's shell sandbox | With BypassSandbox |
+|---|---|---|
+| `~/.ssh`, `~/.config/gh`, `~/.gitconfig` exist | no | no |
+| `/run/user/1000/bus` exists or connects | no | no |
+| `DBUS_SESSION_BUS_ADDRESS` or `SSH_AUTH_SOCK` set | no | no |
+| agy's token file exists | no | yes |
+| write the home root or `/usr` | `Read-only file system` | `Read-only file system` |
+| write the workspace | yes | yes |
+
+The same worker ran `bun install` on a fixture that depends on `is-number` from registry.npmjs.org, which exited 0, and a `git commit` that recorded the owner's identity from the launch environment.
+A second, fresh session in a new workspace started signed in with no prompt and answered its launch prompt.
+`/quit` ended both sessions with exit code 0, and the token kept its mode and modification time.
+Token renewal, which agy does about once an hour, was not observed; the token folder is bound writable, and agy saved its trust answers there from inside the sandbox.
+The bind list and the sign-in refusals are pinned portably by `tests/fm-agy-harness.test.sh`, `tests/fm-agy-clone.test.sh`, and `tests/fm-control-relaunch.test.sh`.
+
 ## What is still unproven
 
-The unauthenticated failure mode was never observed; this host's agy runs signed in, so any auth prompt is a fail-loud credential blocker, not a handled dialog.
+A launch or relaunch with no usable token file refuses before agy starts; an auth prompt inside a running agy is still a credential blocker, not a handled dialog.
+Token renewal inside the sandbox was not observed live.
 No slash-skill invocation form was verified, so skill invocation stays natural language.
 `--continue` and `--conversation` resume were never exercised; recovery uses deterministic relaunch from the brief on disk.
 No primary or secondmate behavior was built or tested, and none is claimed.

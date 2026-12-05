@@ -637,8 +637,11 @@ EOF
   printf 'agy\n' > "$home/config/crew-harness"
   printf '%s\n' "$case_dir/fake/bwrap" > "$home/config/agy-bwrap"
   mkdir -p "$home/.gemini/antigravity-cli"
+  chmod 700 "$home/.gemini/antigravity-cli"
   printf '%s\n' '{"model":"Gemini 3.8 Flash (High)","trustedWorkspaces":["/home/someone/elsewhere"]}' \
     > "$home/.gemini/antigravity-cli/settings.json"
+  printf 'fake-token\n' > "$home/.gemini/antigravity-cli/antigravity-oauth-token"
+  chmod 600 "$home/.gemini/antigravity-cli/antigravity-oauth-token"
   fm_git_worktree "$proj" "$wt" "wt-$name"
   clone="$home/state/agy-clones/$id"
   touch "$home/state/.last-watcher-beat"
@@ -782,6 +785,83 @@ if (s.permissions.allow.some((r) => r.includes("*"))) { console.error("wildcard 
   [ -d "$cache/dotnet-runtime" ] && [ "$(stat -c %a "$cache/dotnet-runtime")" = 700 ] \
     || fail "the private runtime folder is missing or readable by other users"
   pass "fm-spawn: config/agy-network grants agy's shell sandbox its hosts and tools, with a private cache and hook"
+}
+
+test_agy_launch_hides_the_home_and_the_user_sockets() {
+  local id rec out rc launch xdg tools node after_seal
+  id="agy-fence-z33-$$"
+  rec=$(make_agy_spawn_case fence "$id")
+  read_agy_spawn_record "$rec"
+  xdg="$CASE_DIR/xdg-runtime"
+  tools="$HOME_DIR/.local/bin"
+  node="$HOME_DIR/.nvm/versions/node/v1"
+  mkdir -p "$xdg" "$tools" "$node/bin" "$HOME_DIR/.gemini/config" "$HOME_DIR/.ssh"
+  printf '[user]\n\tname = Fence Tester\n\temail = fence@example.invalid\n' > "$HOME_DIR/.gitconfig"
+  printf '%s\n' "read $node" 'read /opt/fm-tool/bin' > "$HOME_DIR/config/agy-network"
+  out=$(unset GIT_CONFIG_GLOBAL; XDG_RUNTIME_DIR="$xdg" DBUS_SESSION_BUS_ADDRESS="unix:path=$xdg/bus" SSH_AUTH_SOCK="$xdg/ssh" \
+    BASE_PATH="$tools:$BASE_PATH" run_agy_spawn "$CASE_DIR" "$HOME_DIR" "$PROJ_DIR" "$CLONE_DIR" "$FAKEBIN_DIR" "$id" \
+    --model gemini-3.8-flash-low)
+  rc=$?
+  expect_code 0 "$rc" "agy spawn inside the hidden-home fence should succeed: $out"
+  launch=$(cat "$CASE_DIR/launch.log")
+  assert_contains "$launch" "'--ro-bind' '/' '/' '--dev' '/dev' '--proc' '/proc' '--bind' '/tmp/fm-$id' '/tmp' '--setenv' 'TMPDIR' '/tmp' '--setenv' 'GOTMPDIR' '/tmp/gotmp' '--tmpfs' '$HOME_DIR'" \
+    "agy launch did not hide the home behind an empty tmpfs after binding its private /tmp"
+  assert_contains "$launch" "'--tmpfs' '$xdg'" "agy launch left the user runtime folder and its sockets visible"
+  assert_contains "$launch" "'--unsetenv' 'DBUS_SESSION_BUS_ADDRESS' '--unsetenv' 'SSH_AUTH_SOCK'" \
+    "agy launch passed the session bus or ssh agent address into the sandbox"
+  assert_contains "$launch" "'--ro-bind' '$tools' '$tools'" "agy launch hid a PATH folder under the home"
+  assert_contains "$launch" "'--ro-bind' '$node' '$node'" "agy launch hid a config/agy-network read path under the home"
+  assert_not_contains "$launch" "'--ro-bind' '/opt/fm-tool/bin'" "agy launch re-bound a read path the read-only root already shows"
+  assert_contains "$launch" "'--ro-bind' '$HOME_DIR/.gemini/config' '$HOME_DIR/.gemini/config'" \
+    "agy launch did not show agy its read-only config folder"
+  for own in .gemini/antigravity-cli .config/antigravity .cache/antigravity; do
+    assert_contains "$launch" "'--bind' '$HOME_DIR/$own' '$HOME_DIR/$own'" "agy launch did not keep agy's own $own writable"
+  done
+  assert_not_contains "$launch" "'$HOME_DIR/.ssh'" "agy launch showed the ssh folder"
+  assert_not_contains "$launch" "'$HOME_DIR/.gitconfig'" "agy launch showed the Git config"
+  assert_not_contains "$launch" "'--bind' '$HOME_DIR' " "agy launch made the whole home writable"
+  assert_contains "$launch" "'--setenv' 'GIT_AUTHOR_NAME' 'Fence Tester' '--setenv' 'GIT_COMMITTER_NAME' 'Fence Tester'" \
+    "agy launch did not carry the Git author name past the hidden Git config"
+  assert_contains "$launch" "'--setenv' 'GIT_AUTHOR_EMAIL' 'fence@example.invalid'" \
+    "agy launch did not carry the Git author email past the hidden Git config"
+  assert_contains "$launch" "'--remount-ro' '$HOME_DIR'" "agy launch left the hidden home writable"
+  assert_contains "$launch" "'--remount-ro' '$xdg'" "agy launch left the hidden runtime folder writable"
+  after_seal=${launch#*"'--remount-ro' '$HOME_DIR'"}
+  assert_not_contains "$after_seal" "'--bind'" "agy launch bound a folder after sealing the hidden home"
+  assert_contains "$after_seal" "'--chdir' '$CLONE_DIR' '--'" "agy launch did not seal the hidden home before it started agy"
+  pass "fm-spawn: agy's sandbox hides the home and the user sockets, and shows back only the tools, read paths, and agy's own folders"
+}
+
+test_agy_spawn_without_a_usable_sign_in_refuses_before_anything_is_created() {
+  local id rec out rc token case_name
+  for case_name in missing empty linked open-file open-folder; do
+    id="agy-signin-$case_name-z34-$$"
+    rec=$(make_agy_spawn_case "signin-$case_name" "$id")
+    read_agy_spawn_record "$rec"
+    token="$HOME_DIR/.gemini/antigravity-cli/antigravity-oauth-token"
+    case "$case_name" in
+      missing) rm "$token" ;;
+      empty) : > "$token" ;;
+      linked) mv "$token" "$token.real" && ln -s "$token.real" "$token" ;;
+      open-file) chmod 644 "$token" ;;
+      open-folder) chmod 755 "${token%/*}" ;;
+    esac
+    rc=0
+    out=$(run_agy_spawn "$CASE_DIR" "$HOME_DIR" "$PROJ_DIR" "$CLONE_DIR" "$FAKEBIN_DIR" "$id" \
+      --model gemini-3.8-flash-low) || rc=$?
+    [ "$rc" -ne 0 ] || fail "an agy sign-in token that is $case_name must refuse the spawn"
+    assert_contains "$out" "refusing to launch agy for task $id" "the $case_name refusal did not name the task"
+    case "$case_name" in
+      open-*) assert_contains "$out" "is open to other users; run: chmod 700" "the $case_name refusal did not give the fix" ;;
+      *) assert_contains "$out" "fm-agy-clone.sh signin" "the $case_name refusal did not give the sign-in command"
+        assert_contains "$out" "FM_HOME=$HOME_DIR" "the $case_name refusal did not name this home" ;;
+    esac
+    [ -s "$CASE_DIR/launch.log" ] && fail "a $case_name sign-in token still produced a launch command" || true
+    assert_not_contains "$(cat "$CASE_DIR/tmux-calls.log")" "new-window" "a $case_name sign-in token still created an endpoint"
+    [ ! -e "$CLONE_DIR" ] || fail "a $case_name sign-in token still created the agy clone"
+    [ ! -e "$HOME_DIR/state/$id.meta" ] || fail "a $case_name sign-in token still published a task record"
+  done
+  pass "fm-spawn: an agy launch without a usable sign-in token refuses with the fix before anything is created"
 }
 
 test_agy_invalid_network_file_refuses_before_pane_creation() {
@@ -1147,6 +1227,8 @@ test_herdr_lone_unregistered_pane_is_agent_free
 test_herdr_malformed_and_failed_reads_stay_unknown
 test_agy_launch_runs_sandboxed_auto_mode_in_a_private_clone
 test_agy_network_file_grants_its_hosts_tools_and_a_private_cache
+test_agy_launch_hides_the_home_and_the_user_sockets
+test_agy_spawn_without_a_usable_sign_in_refuses_before_anything_is_created
 test_agy_invalid_network_file_refuses_before_pane_creation
 test_agy_footer_or_banner_alone_proves_auto_mode
 test_agy_auto_mode_fallback_fails_the_spawn

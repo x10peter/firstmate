@@ -1040,6 +1040,9 @@ resolve_relaunch_profile() {
   agy_state=$(cd "$STATE" 2>/dev/null && pwd -P) || die "task $ID's state directory cannot be resolved"
   agy_refusal=$(fm_agy_relaunch_check "$agy_state" "$ID" "$META" "$KIND" "$TARGET_HARNESS") \
     || die "$agy_refusal; nothing was stopped"
+  if [ "$TARGET_HARNESS" = agy ]; then
+    agy_refusal=$(fm_agy_signin_check "$HOME" "$FM_HOME") || die "$agy_refusal; nothing was stopped"
+  fi
   # A model or effort chosen for the previous harness does not transfer to a
   # different one, so an explicit harness change resets both axes unless the
   # caller names them too.
