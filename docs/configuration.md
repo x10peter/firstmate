@@ -1890,6 +1890,27 @@ With the file present, each agy ship or scout also gets a disk-backed package ca
 The outer sandbox names it in the cache variables of bun, npm, uv, pip, NuGet, and the dotnet CLI, and agy's file tool may write it.
 Beside it, `state/agy-caches/<id>.bash-env` is a read-only shell hook named by `BASH_ENV`: agy's sandbox drops `XDG_RUNTIME_DIR`, and .NET 10 then needs a writable `$HOME/.dotnet` for its named locks, so the hook names a private runtime folder inside the cache instead.
 
+The task cache is layered over the host user's own package caches, so a package already on the host installs with no download, for example with `bun install --offline`, `npm ci --offline`, `uv sync --offline`, or a `dotnet restore` whose packages are all in the host cache.
+Each existing host cache is the read-only lower layer of an overlay mounted on its tool folder in the task cache, which stays the writable upper layer:
+
+| Tool | Host cache | Task cache folder |
+| --- | --- | --- |
+| bun | `~/.bun/install/cache` | `bun` |
+| npm | `~/.npm/_cacache` | `npm/_cacache` |
+| uv | `~/.cache/uv` | `uv` |
+| uv-managed Python | `~/.local/share/uv/python` | `uv-python` |
+| pip | `~/.cache/pip` | `pip` |
+| NuGet | `~/.nuget/packages` | `nuget/packages` |
+
+A package missing from the host cache downloads from the listed hosts into the task's folder, as before.
+Every write, change, or delete lands in the task's folder, so a task never changes a host cache that other workers and the host user share, and the host cache paths themselves stay hidden with the home directory.
+No copy is made: a task's cache holds only what the task added or changed.
+The overlays' work folders sit beside the cache at `state/agy-caches/<id>.work/`, outside the sandbox, and are removed with it.
+Only these default locations are layered, whatever the environment of the launching shell says.
+An absent host cache, a tool that is not installed, or a bwrap that cannot mount an overlay leaves that folder a plain task cache, and the launch continues; the last case prints a warning.
+pip resolves only from a package index, so its layer saves downloads but does not make `pip install` work offline; `uv pip install --offline` does.
+A host cache changed while a task is running may show that task a stale view of it.
+
 A listed host accepts every HTTP method, not only downloads, so list only hosts the projects need.
 `127.0.0.1`, `localhost`, and other IP literals stay unreachable through agy's proxy, and the sandbox still hides credentials, agent sockets, and container sockets.
 The file does not stop agy from retrying a failed command outside its sandbox; it only removes the most common reason to.

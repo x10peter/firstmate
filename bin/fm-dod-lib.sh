@@ -421,20 +421,33 @@ EOF
 # the project for a trusted runtime to review and deliver; a scout's is its
 # report. It states its own precedence, so the mode's ordinary push,
 # pull-request, and no-mistakes steps above it are superseded rather than
-# restated.
+# restated. <packages> is `cache` when config/agy-network gives the shell its
+# registries and a package cache over the host's caches (bin/fm-agy-clone-lib.sh),
+# and empty otherwise.
 # shellcheck disable=SC2016  # backticks are literal Markdown code spans in brief text.
-fm_brief_agy_overlay() {  # <kind> <branch> <clone> <data-dir>
-  local kind=$1 branch=$2 clone=$3 data=$4
+fm_brief_agy_overlay() {  # <kind> <branch> <clone> <data-dir> [<packages>]
+  local kind=$1 branch=$2 clone=$3 data=$4 packages=${5:-}
   cat <<'EOF'
 
 # Current agy sandbox contract
 This section supersedes every earlier instruction in this brief about worktree setup, delivery, pushing, pull requests, no-mistakes, and the done line.
-You run inside a sandbox: your commands have no network, and every path outside the places listed here is read-only.
 EOF
+  if [ "$packages" = cache ]; then
+    echo 'You run inside a sandbox: your commands reach only the package registries firstmate allows, and every path outside the places listed here is read-only.'
+  else
+    echo 'You run inside a sandbox: your commands have no network, and every path outside the places listed here is read-only.'
+  fi
   printf 'Your writable places are exactly your private clone `%s` (your working directory, Git included), your status file, your steering inbox, and your task data folder `%s`.\n' "$clone" "$data"
+  echo 'A write anywhere else fails with `read-only file system`; do not retry it or look for another way around it.'
+  if [ "$packages" = cache ]; then
+    cat <<'EOF'
+Never push, fetch, open a pull request, or run no-mistakes: they cannot work here, and firstmate collects your work instead.
+Install dependencies with the project's own tools (such as `bun install`, `npm ci`, `uv sync`, or `dotnet restore`): a package already in the host's package caches installs with no download, and a missing one downloads from the allowed registries into your private package cache.
+EOF
+  else
+    echo 'Never push, fetch, open a pull request, run no-mistakes, or download packages: they cannot work here, and firstmate collects your work instead.'
+  fi
   cat <<'EOF'
-A write anywhere else fails with `read-only file system`; do not retry it or look for another way around it.
-Never push, fetch, open a pull request, run no-mistakes, or download packages: they cannot work here, and firstmate collects your work instead.
 Do not add AI co-author trailers to commits.
 EOF
   if [ "$kind" = ship ]; then

@@ -69,6 +69,19 @@
 # command agy runs. docs/configuration.md owns the file format;
 # docs/verification/agy.md owns the evidence.
 #
+# HOST PACKAGE CACHES (fm_agy_cache_layer_words). Each tool folder of the task
+# cache is an overlay whose read-only lower layer is the host user's own cache
+# for that tool (fm_agy_host_caches) and whose upper layer is the task's
+# folder, so a package already on the host installs with no download, a
+# missing one still comes from the config/agy-network hosts, and every write,
+# delete, or replace lands in the task's folder: overlayfs never writes a lower
+# layer, and the host cache path itself stays behind the hidden home. A bind
+# alone would leave bun, npm, and uv without the writable cache they need, and
+# a copy would cost the whole cache's size per task. The overlay work folders
+# sit beside the cache, outside the sandbox. A host cache that is absent, a task
+# folder that is not a real folder, or a bwrap that cannot mount an overlay
+# (fm_agy_overlay_probe) leaves that folder a plain task cache, as before.
+#
 # BWRAP RESOLUTION (fm_agy_bwrap_resolve). The first candidate whose namespace
 # probe passes wins: config/agy-bwrap when that file names one (and then only
 # it), else the stable Codex path, else every bwrap on PATH. Ubuntu's
@@ -88,6 +101,8 @@
 #                             removed with the clone
 #   agy-caches/<id>.bash-env  the cache's read-only shell hook, rewritten on
 #                             every launch and relaunch, removed with the clone
+#   agy-caches/<id>.work/     the cache overlays' work folders, outside the
+#                             sandbox, removed with the clone
 # Meta keys (state/<id>.meta, last value wins):
 #   workspace=agy-clone       the task's worktree= is a private agy clone
 #   agy_collected=<sha>       collection copied this head into the project
@@ -117,6 +132,84 @@ fm_agy_cache_path() {  # <state> <id>
 
 fm_agy_cache_env_path() {  # <cache-dir>
   printf '%s.bash-env' "$1"
+}
+
+fm_agy_cache_work_path() {  # <cache-dir>
+  printf '%s.work' "$1"
+}
+
+# Prints one "<task-cache-folder><TAB><host-cache>" pair per line: each folder
+# a cache variable in fm_agy_wrap_words names (relative to the task cache), and
+# the matching tool's default cache under <home>.
+fm_agy_host_caches() {  # <home>
+  local home=${1%/}
+  printf '%s\t%s\n' \
+    bun "$home/.bun/install/cache" \
+    npm/_cacache "$home/.npm/_cacache" \
+    uv "$home/.cache/uv" \
+    uv-python "$home/.local/share/uv/python" \
+    pip "$home/.cache/pip" \
+    nuget/packages "$home/.nuget/packages"
+}
+
+# 0 when <bwrap> can mount the overlay fm_agy_cache_layer_words uses, tried in
+# a scratch folder under <dir>, on the same filesystem as the task layers.
+fm_agy_overlay_probe() {  # <bwrap> <dir>
+  local scratch rc=1
+  scratch=$(mktemp -d "$2/.probe.XXXXXX") || return 1
+  if mkdir "$scratch/lower" "$scratch/upper" "$scratch/work" "$scratch/mnt"; then
+    fm_run_timed "$FM_AGY_BWRAP_PROBE_SECS" "$1" --die-with-parent --unshare-pid \
+      --ro-bind / / --dev /dev --proc /proc \
+      --overlay-src "$scratch/lower" --overlay "$scratch/upper" "$scratch/work" "$scratch/mnt" -- /bin/true \
+      </dev/null >/dev/null 2>&1 && rc=0
+  fi
+  chmod -R u+rwx -- "$scratch" 2>/dev/null || true
+  rm -rf -- "$scratch"
+  return "$rc"
+}
+
+# Fills the array FM_AGY_CACHE_LAYERS with the bwrap words that layer each
+# existing host cache (fm_agy_host_caches) under <home> read-only beneath its
+# folder of the prepared task cache <cache-dir> (the header's HOST PACKAGE
+# CACHES). A caller adds them after the cache's own bind. Never fails: what
+# cannot be layered stays a plain task cache, with a warning on stderr when the
+# reason is not simply an absent host cache. A task folder is created only
+# under real folders, so a symlink the worker planted in its cache never
+# redirects the upper layer outside it.
+fm_agy_cache_layer_words() {  # <bwrap> <home> <cache-dir>
+  local bwrap=$1 home=$2 cache=$3 work sub src top upper layer
+  local -a present=()
+  FM_AGY_CACHE_LAYERS=()
+  while IFS=$'\t' read -r sub src; do
+    [ -d "$src" ] && present+=("$sub" "$src")
+  done < <(fm_agy_host_caches "$home")
+  [ "${#present[@]}" -gt 0 ] || return 0
+  work=$(fm_agy_cache_work_path "$cache")
+  if [ -L "$work" ] || ! mkdir -p "$work" || ! chmod 700 "$work"; then
+    echo "warning: agy cache work folder '$work' is not usable; agy installs download packages as before" >&2
+    return 0
+  fi
+  if ! fm_agy_overlay_probe "$bwrap" "$work"; then
+    echo "warning: $bwrap cannot mount an overlay, so agy installs cannot reuse the host's package caches and download them as before" >&2
+    return 0
+  fi
+  set -- "${present[@]}"
+  while [ "$#" -ge 2 ]; do
+    sub=$1 src=$2
+    shift 2
+    top=$cache/${sub%%/*}
+    upper=$cache/$sub
+    layer=$work/${sub//\//-}
+    # overlayfs takes its layers as one comma- and colon-separated option.
+    case "$src$upper$layer" in
+      *[,:\\]*) echo "warning: agy cannot layer '$src' (a comma, colon, or backslash in a path); that cache downloads as before" >&2; continue ;;
+    esac
+    if [ -L "$top" ] || [ -L "$upper" ] || ! mkdir -p "$upper" "$layer" || [ -L "$top" ] || [ -L "$upper" ] || [ ! -d "$upper" ]; then
+      echo "warning: agy cache folder '$upper' is not a real folder; it is not layered over '$src'" >&2
+      continue
+    fi
+    FM_AGY_CACHE_LAYERS+=(--overlay-src "$src" --overlay "$upper" "$layer" "$upper")
+  done
 }
 
 # Creates <cache-dir> (mode 700) with its two private runtime folders and
@@ -470,11 +563,13 @@ fm_agy_fence_words() {  # <bwrap> <home> <task-tmp> <agy-bin> [<read-path>]...
 # task /tmp replaces. Each --rule is one fm_agy_network_rules line, the same
 # list fm_agy_settings_write takes; each read_file(<path>) rule's path is
 # shown read-only. A non-empty <cache-dir> (prepared by fm_agy_cache_prepare)
-# is bound read-write, its hook read-only, and the cache is named by every
-# package tool's cache variable, a private runtime folder, and BASH_ENV for
-# its hook, so installs never need the hidden home. The home's Git identity,
-# when it has one, is passed as the GIT_AUTHOR_* and GIT_COMMITTER_*
-# variables, because the hidden home hides the Git config that names it.
+# is bound read-write with each existing host cache layered read-only beneath
+# its tool folder (fm_agy_cache_layer_words), its hook read-only, and the
+# cache is named by every package tool's cache variable, a private runtime
+# folder, and BASH_ENV for its hook, so installs never need the hidden home.
+# The home's Git identity, when it has one, is passed as the GIT_AUTHOR_* and
+# GIT_COMMITTER_* variables, because the hidden home hides the Git config that
+# names it.
 fm_agy_wrap_words() {  # [--rule <rule>]... <bwrap> <agy-bin> <clone> <status> <inbox> <data-dir> <task-tmp> <home> <settings> [<cache-dir>]
   local -a reads=() words
   local bwrap agy clone status inbox data tmp home settings cache path f name email
@@ -517,7 +612,9 @@ fm_agy_wrap_words() {  # [--rule <rule>]... <bwrap> <agy-bin> <clone> <status> <
   done
   if [ -n "$cache" ]; then
     path=$(fm_agy_cache_env_path "$cache")
+    fm_agy_cache_layer_words "$bwrap" "$home" "$cache"
     words+=(--bind "$cache" "$cache"
+      ${FM_AGY_CACHE_LAYERS[@]+"${FM_AGY_CACHE_LAYERS[@]}"}
       --ro-bind "$path" "$path"
       --setenv BASH_ENV "$path"
       --setenv BUN_INSTALL_CACHE_DIR "$cache/bun"
@@ -630,22 +727,24 @@ fm_agy_inbox_quarantine() {  # <state> <id>
   printf '%s' "$quarantine"
 }
 
-# Removes a task's clone directory, package cache, and settings file. The
-# caller owns the landed-work decision; this only refuses a path that is not
-# the task's clone or cache.
+# Removes a task's clone directory, package cache with its overlay work
+# folders, and settings file. The caller owns the landed-work decision; this
+# only refuses a path that is not the task's clone or cache.
 fm_agy_clone_remove() {  # <state> <id>
-  local state=$1 id=$2 clone cache
+  local state=$1 id=$2 clone cache dir
   clone=$(fm_agy_clone_path "$state" "$id")
   cache=$(fm_agy_cache_path "$state" "$id")
   rm -f -- "$(fm_agy_settings_path "$state" "$id")" "$(fm_agy_cache_env_path "$cache")"
-  if [ -e "$cache" ] || [ -L "$cache" ]; then
-    [ -d "$cache" ] && [ ! -L "$cache" ] || {
-      echo "error: agy cache path '$cache' is not a real directory; refusing to remove it" >&2
+  # An overlay leaves its work folder mode 000, so the walk restores u+rwx.
+  for dir in "$cache" "$(fm_agy_cache_work_path "$cache")"; do
+    [ -e "$dir" ] || [ -L "$dir" ] || continue
+    [ -d "$dir" ] && [ ! -L "$dir" ] || {
+      echo "error: agy cache path '$dir' is not a real directory; refusing to remove it" >&2
       return 1
     }
-    chmod -R u+w -- "$cache" 2>/dev/null || true
-    rm -rf -- "$cache"
-  fi
+    chmod -R u+rwx -- "$dir" 2>/dev/null || true
+    rm -rf -- "$dir"
+  done
   [ -e "$clone" ] || [ -L "$clone" ] || return 0
   [ -d "$clone" ] && [ ! -L "$clone" ] || {
     echo "error: agy clone path '$clone' is not a real directory; refusing to remove it" >&2

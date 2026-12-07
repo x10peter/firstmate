@@ -320,6 +320,25 @@ read /home/linux/.nvm/versions/node/v24.21.0
 
 Asked only to install each project's dependencies with bun, `uv sync`, and `dotnet restore <solution>.sln`, and to clone a GitHub repository, the worker ran `bun install --cwd ...` twice, `uv sync --directory ...`, `dotnet restore .../<solution>.sln`, and `git clone https://github.com/octocat/Hello-World ...`; all five exited 0, and its transcript held no `BypassSandbox: true` call and no sandbox error.
 
+## Host package caches in the task cache
+
+Checked on 2026-12-07 on the same host with bun 1.4.2, npm 12.2.1, uv 0.11.21, and .NET SDK 10.0.115, using the bwrap bundled with Codex, which mounts overlays.
+The stock `/usr/bin/bwrap` 0.9.0 on this host has no `--overlay` option.
+`fm_agy_wrap_words` built the launch for a task under the real home and the `config/agy-network` above, with a script in place of agy, so the commands ran in the outer sandbox and not in agy's own shell sandbox.
+Each of the six host caches that existed became an overlay on its task cache folder, and with `HTTPS_PROXY` pointed at a closed port so no registry was reachable:
+
+| Command | Result |
+|---|---|
+| `bun install --offline --frozen-lockfile` (`is-number`, `ms`) | exit 0; installed files have one link each |
+| `npm ci --offline` (same packages) | exit 0 |
+| `uv sync --offline` (`annotated-types`) | exit 0; the package imports |
+| `dotnet restore --source <empty folder>` (`Newtonsoft.Json` 13.0.3) | exit 0 |
+| create a file under each host cache path | refused: the path is inside the hidden home |
+| create a file in `$BUN_INSTALL_CACHE_DIR` | written to the task's `bun` folder |
+
+Afterwards the task's folders held only the new file and uv's lock and metadata files, and the host caches' sample files and folder times were unchanged.
+`tests/fm-agy-clone.test.sh` pins the layering with a real bwrap when the host has one that mounts overlays: a host package reads through the task cache, a write, change, or delete lands in the task's folder and survives a relaunch, the host files never change, and a missing host cache launches with a plain task cache.
+
 ## Hidden home and fenced sign-in (agy 1.5.25)
 
 Checked on 2026-12-05 on the same host with agy 1.5.25 and the `config/agy-network` above.
@@ -354,6 +373,7 @@ The bind list and the sign-in refusals are pinned portably by `tests/fm-agy-harn
 
 A launch or relaunch with no usable token file refuses before agy starts; an auth prompt inside a running agy is still a credential blocker, not a handled dialog.
 Token renewal inside the sandbox was not observed live.
+An offline install from the host package caches was run in the outer sandbox only, not by a live agy worker in its own shell sandbox; that sandbox grants writes to the task cache, and the overlays are mounted beneath it.
 No slash-skill invocation form was verified, so skill invocation stays natural language.
 `--continue` and `--conversation` resume were never exercised; recovery uses deterministic relaunch from the brief on disk.
 

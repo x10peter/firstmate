@@ -730,6 +730,9 @@ test_agy_launch_runs_sandboxed_auto_mode_in_a_private_clone() {
   assert_not_contains "$launch" "unshare-net" "agy launch cut the network agy needs to reach its model"
   assert_not_contains "$launch" "agy-caches" "agy launch made a package cache without config/agy-network"
   assert_not_contains "$launch" "BASH_ENV" "agy launch set a shell hook without config/agy-network"
+  assert_not_contains "$launch" "--overlay" "agy launch layered a host package cache without config/agy-network"
+  assert_grep "or download packages" "$HOME_DIR/data/$id/launch-brief.md" \
+    "the agy brief did not say packages cannot be downloaded without config/agy-network"
   assert_contains "$launch" "$FAKEBIN_DIR/agy" "agy launch did not pin the resolved absolute binary"
   assert_contains "$launch" "--prompt-interactive" "agy launch did not carry the brief via --prompt-interactive"
   assert_contains "$launch" "--model 'gemini-3.8-flash-low'" "agy launch did not carry the requested model"
@@ -776,6 +779,7 @@ test_agy_network_file_grants_its_hosts_tools_and_a_private_cache() {
   read_agy_spawn_record "$rec"
   printf '%s\n' '# package hosts' 'host Registry.NPMjs.org' '' 'host files.pythonhosted.org  # wheels' \
     'read /opt/fm-tool/bin/' > "$HOME_DIR/config/agy-network"
+  mkdir -p "$HOME_DIR/.bun/install/cache"
   out=$(run_agy_spawn "$CASE_DIR" "$HOME_DIR" "$PROJ_DIR" "$CLONE_DIR" "$FAKEBIN_DIR" "$id" \
     --model gemini-3.8-flash-low --effort low)
   rc=$?
@@ -793,6 +797,11 @@ test_agy_network_file_grants_its_hosts_tools_and_a_private_cache() {
   assert_contains "$launch" "'--setenv' 'NUGET_PACKAGES' '$cache/nuget/packages'" "agy launch did not point NuGet at the package cache"
   assert_contains "$launch" "'--setenv' 'BASH_ENV' '$hook'" "agy launch did not name the cache's shell hook"
   assert_not_contains "$launch" "'--bind' '$hook'" "agy launch made the cache's shell hook writable"
+  assert_contains "$launch" "'--overlay-src' '$HOME_DIR/.bun/install/cache' '--overlay' '$cache/bun' '$cache.work/bun' '$cache/bun'" \
+    "agy launch did not layer the host bun cache read-only beneath the task's bun folder"
+  assert_not_contains "$launch" "'--overlay' '$cache/uv'" "agy launch layered a uv cache the host does not have"
+  assert_grep "installs with no download" "$HOME_DIR/data/$id/launch-brief.md" "the agy brief did not say host-cached packages install"
+  assert_no_grep "or download packages" "$HOME_DIR/data/$id/launch-brief.md" "the agy brief still says packages cannot be downloaded"
   node -e '
 const s = require(process.argv[1]);
 const [cache, hook] = process.argv.slice(2);
@@ -808,7 +817,7 @@ if (s.permissions.allow.some((r) => r.includes("*"))) { console.error("wildcard 
     || fail "the shell hook replaced an XDG_RUNTIME_DIR that was already set"
   [ -d "$cache/dotnet-runtime" ] && [ "$(stat -c %a "$cache/dotnet-runtime")" = 700 ] \
     || fail "the private runtime folder is missing or readable by other users"
-  pass "fm-spawn: config/agy-network grants agy's shell sandbox its hosts and tools, with a private cache and hook"
+  pass "fm-spawn: config/agy-network grants agy's shell sandbox its hosts and tools, with a private cache over the host caches and hook"
 }
 
 test_agy_launch_hides_the_home_and_the_user_sockets() {

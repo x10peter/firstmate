@@ -4674,7 +4674,7 @@ if [ "$KIND" = ship ] || [ "$KIND" = scout ]; then
       printf '\n' &&
       cat "$SOURCE_BRIEF" &&
       if [ "$AGY_CLONE" = 1 ]; then
-        fm_brief_agy_overlay "$KIND" "${BRANCH:-}" "$AGY_CLONE_DIR" "$DATA/$ID"
+        fm_brief_agy_overlay "$KIND" "${BRANCH:-}" "$AGY_CLONE_DIR" "$DATA/$ID" "${AGY_NETWORK_RULES:+cache}"
       elif [ "$AGY_SWITCH" = 1 ]; then
         fm_brief_agy_switch_overlay "$BRANCH" "$AGY_COLLECTED_HEAD"
       fi &&

@@ -21,6 +21,13 @@
 #   6. The sign-in (bin/fm-agy-clone.sh signin) runs only in a terminal, runs
 #      agy inside the same hidden-home sandbox a launch uses, leaves the token
 #      owner-only, and fails with the sign-in command when no token was saved.
+#   7. The task's package cache layers each host package cache read-only
+#      beneath its tool folder: inside the sandbox a host package reads through
+#      the cache, every write, change, and delete lands in the task's folder,
+#      the host cache path itself is not writable, and the host files never
+#      change. A missing host cache, or a bwrap that cannot mount an overlay,
+#      still builds the launch with a plain task cache. Removal also clears the
+#      overlay work folders, whose inner folder overlayfs leaves mode 000.
 set -u
 
 # shellcheck source=tests/lib.sh
@@ -30,7 +37,7 @@ fm_git_identity fmtest fmtest@example.invalid
 COLLECT="$ROOT/bin/fm-agy-clone.sh"
 TEARDOWN="$ROOT/bin/fm-teardown.sh"
 TMP_ROOT=$(fm_test_tmproot fm-agy-clone)
-ID=agy-c1
+ID='agy-c1'
 
 # make_case <name>: a firstmate home whose task $ID is an agy ship with one
 # commit in its private clone and a done line naming that head. Sets CASE,
@@ -70,14 +77,17 @@ make_case() {
 }
 
 # make_cache: the task's package cache, as config/agy-network leaves it, with
-# a read-only folder like the ones package tools write, and its hook beside it.
-# Sets CACHE and CACHE_HOOK.
+# a read-only folder like the ones package tools write, its hook beside it, and
+# its overlay work folders with the mode-000 folder overlayfs leaves there.
+# Sets CACHE, CACHE_HOOK, and CACHE_WORK.
 make_cache() {
   CACHE="$STATE_REAL/agy-caches/$ID"
   CACHE_HOOK="$CACHE.bash-env"
-  mkdir -p "$CACHE/uv/archive"
+  CACHE_WORK="$CACHE.work"
+  mkdir -p "$CACHE/uv/archive" "$CACHE_WORK/uv/work"
   printf 'pkg\n' > "$CACHE/uv/archive/file"
   chmod 555 "$CACHE/uv/archive"
+  chmod 000 "$CACHE_WORK/uv/work"
   printf 'hook\n' > "$CACHE_HOOK"
   chmod 444 "$CACHE_HOOK"
 }
@@ -110,6 +120,7 @@ test_collect_copies_the_named_head_records_it_and_removes_the_clone() {
   [ ! -e "$STATE_REAL/$ID.agy-settings.json" ] || fail "collection left the agy settings file behind"
   [ ! -e "$CACHE" ] || fail "collection left the agy package cache behind"
   [ ! -e "$CACHE_HOOK" ] || fail "collection left the agy package cache hook behind"
+  [ ! -e "$CACHE_WORK" ] || fail "collection left the agy package cache's overlay work folders behind"
   [ -z "$(git -C "$PROJ" for-each-ref refs/fm-agy-collect)" ] || fail "collection left its temporary ref behind"
   assert_contains "$out" "fm-control.sh $ID relaunch --harness" "collection did not name the relaunch that continues the task"
   out=$(run_collect); rc=$?
@@ -273,6 +284,7 @@ test_teardown_removes_a_collected_clone() {
   [ ! -e "$STATE_REAL/$ID.agy-settings.json" ] || fail "teardown left the agy settings file behind"
   [ ! -e "$CACHE" ] || fail "teardown left the agy package cache behind"
   [ ! -e "$CACHE_HOOK" ] || fail "teardown left the agy package cache hook behind"
+  [ ! -e "$CACHE_WORK" ] || fail "teardown left the agy package cache's overlay work folders behind"
   [ ! -e "$CASE/git-in-clone" ] || fail "teardown ran Git inside the agy clone: $(cat "$CASE/git-in-clone")"
   pass "fm-teardown: removes an agy clone and its package cache once collection recorded its head"
 }
@@ -416,6 +428,175 @@ test_review_diff_and_promote_never_read_an_agy_clone() {
   pass "fm-review-diff and fm-promote: refuse to read or convert an agy clone in place"
 }
 
+# Host package caches ---------------------------------------------------------
+
+# layer_case <name>: make_case plus a prepared package cache for the task and a
+# separate user home whose package caches the sandbox may layer. Sets
+# USER_HOME, CACHE, and CACHE_WORK.
+layer_case() {
+  make_case "$1"
+  USER_HOME="$CASE/user"
+  CACHE="$STATE_REAL/agy-caches/$ID"
+  CACHE_WORK="$CACHE.work"
+  mkdir -p "$USER_HOME" "$CASE/inbox" "$CASE/tmp"
+  printf '{}\n' > "$CASE/settings.json"
+}
+
+# add_host_caches: bun and uv caches in the user home, with one package each;
+# the other tools have none.
+add_host_caches() {
+  mkdir -p "$USER_HOME/.bun/install/cache/is-number@7.0.0" "$USER_HOME/.cache/uv/archive-v0"
+  printf 'host bun\n' > "$USER_HOME/.bun/install/cache/is-number@7.0.0/index.js"
+  printf 'host uv\n' > "$USER_HOME/.cache/uv/archive-v0/wheel"
+}
+
+# build_words <bwrap>: prepares the task's package cache and writes the sandbox
+# words fm_agy_wrap_words builds for it to $CASE/words, its stderr to
+# $CASE/words.err. Returns the build's exit code.
+build_words() {
+  (
+    # shellcheck source=bin/fm-agy-clone-lib.sh
+    . "$ROOT/bin/fm-agy-clone-lib.sh"
+    fm_agy_cache_prepare "$CACHE" || exit 97
+    fm_agy_wrap_words "$1" "$CASE/fakebin/agy" "$CLONE" "$STATE_REAL/$ID.status" "$CASE/inbox" \
+      "$HOME_DIR/data/$ID" "$CASE/tmp" "$USER_HOME" "$CASE/settings.json" "$CACHE"
+  ) >"$CASE/words" 2>"$CASE/words.err"
+}
+
+# in_sandbox <script>: runs <script>, a file in the clone, with bash in agy's
+# place inside the sandbox the last build_words built.
+in_sandbox() {
+  local words
+  words=$(cat "$CASE/words")
+  eval "$words /bin/bash $(printf %q "$1")" 2>&1
+}
+
+# overlay_bwrap: prints a bwrap on this host that builds agy's sandbox and
+# mounts an overlay, or nothing.
+overlay_bwrap() {
+  (
+    # shellcheck source=bin/fm-agy-clone-lib.sh
+    . "$ROOT/bin/fm-agy-clone-lib.sh"
+    bwrap=$(fm_agy_bwrap_resolve "$TMP_ROOT/no-config" 2>/dev/null) &&
+      fm_agy_overlay_probe "$bwrap" "$TMP_ROOT" && printf '%s\n' "$bwrap"
+  )
+}
+
+remove_clone() {
+  (
+    # shellcheck source=bin/fm-agy-clone-lib.sh
+    . "$ROOT/bin/fm-agy-clone-lib.sh"
+    fm_agy_clone_remove "$STATE_REAL" "$ID"
+  )
+}
+
+test_cache_layers_host_caches_read_only_beneath_the_task_cache() {
+  local bwrap out rc host words
+  bwrap=$(overlay_bwrap)
+  [ -n "$bwrap" ] || { echo "skip: no bwrap on this host builds agy's sandbox with an overlay"; return 0; }
+  layer_case layers
+  add_host_caches
+  host="$USER_HOME/.bun/install/cache"
+  build_words "$bwrap"; rc=$?
+  expect_code 0 "$rc" "building the sandbox with host caches should succeed: $(cat "$CASE/words.err")"
+  words=$(cat "$CASE/words")
+  assert_contains "$words" "'--overlay-src' '$host' '--overlay' '$CACHE/bun' '$CACHE_WORK/bun' '$CACHE/bun'" \
+    "the sandbox did not layer the host bun cache beneath the task's bun folder"
+  assert_contains "$words" "'--overlay-src' '$USER_HOME/.cache/uv' '--overlay' '$CACHE/uv'" \
+    "the sandbox did not layer the host uv cache beneath the task's uv folder"
+  assert_not_contains "$words" "'$CACHE/npm/_cacache'" "the sandbox layered an npm cache the host does not have"
+  {
+    printf 'host=%q\n' "$host"
+    cat <<'PROBE'
+b=$BUN_INSTALL_CACHE_DIR
+cat "$b/is-number@7.0.0/index.js"
+echo task > "$b/new-package" && echo wrote-new
+echo changed >> "$b/is-number@7.0.0/index.js" && echo changed-host-package
+rm "$UV_CACHE_DIR/archive-v0/wheel" && echo deleted-host-package
+if { echo poison > "$host/is-number@7.0.0/index.js"; } 2>/dev/null; then echo host-write-ok; else echo host-write-refused; fi
+if { mkdir -p "$host" && echo poison > "$host/planted"; } 2>/dev/null; then echo host-create-ok; else echo host-create-refused; fi
+PROBE
+  } > "$CLONE/probe.sh"
+  out=$(in_sandbox "$CLONE/probe.sh"); rc=$?
+  expect_code 0 "$rc" "the sandboxed probe should run: $out"
+  assert_contains "$out" "host bun" "a host package did not read through the task's cache"
+  assert_contains "$out" "wrote-new" "a new package could not be written to the task's cache"
+  assert_contains "$out" "changed-host-package" "a host package could not be changed through the task's cache"
+  assert_contains "$out" "deleted-host-package" "a host package could not be deleted through the task's cache"
+  assert_contains "$out" "host-write-refused" "the sandbox could write the host cache path"
+  assert_contains "$out" "host-create-refused" "the sandbox could create the host cache path"
+  [ "$(cat "$host/is-number@7.0.0/index.js")" = "host bun" ] || fail "a host package changed"
+  [ "$(cat "$USER_HOME/.cache/uv/archive-v0/wheel")" = "host uv" ] || fail "a host package was deleted"
+  [ ! -e "$host/new-package" ] && [ ! -e "$host/planted" ] || fail "a file was added to the host cache"
+  [ "$(cat "$CACHE/bun/new-package")" = task ] || fail "the new package did not land in the task's cache"
+  [ "$(cat "$CACHE/bun/is-number@7.0.0/index.js")" = "host bun"$'\n'changed ] \
+    || fail "the changed package did not land in the task's cache"
+  cat > "$CLONE/again.sh" <<'PROBE'
+cat "$BUN_INSTALL_CACHE_DIR/new-package"
+cat "$UV_CACHE_DIR/archive-v0/wheel" || echo still-deleted
+PROBE
+  build_words "$bwrap" || fail "rebuilding the sandbox for a relaunch failed: $(cat "$CASE/words.err")"
+  out=$(in_sandbox "$CLONE/again.sh"); rc=$?
+  expect_code 0 "$rc" "the relaunched probe should run: $out"
+  assert_contains "$out" "task" "a relaunch lost the task's own package"
+  assert_contains "$out" "still-deleted" "a relaunch brought back a package the task deleted"
+  remove_clone || fail "removing the task's clone and cache failed"
+  [ ! -e "$CACHE" ] && [ ! -e "$CACHE_WORK" ] || fail "removal left the task's cache or its overlay work folders"
+  [ "$(cat "$host/is-number@7.0.0/index.js")" = "host bun" ] || fail "removal changed the host cache"
+  pass "agy sandbox: host package caches read through a writable task cache and never change"
+}
+
+test_cache_without_host_caches_launches_with_a_plain_task_cache() {
+  local bwrap out rc
+  bwrap=$(overlay_bwrap)
+  [ -n "$bwrap" ] || { echo "skip: no bwrap on this host builds agy's sandbox with an overlay"; return 0; }
+  layer_case nohost
+  build_words "$bwrap"; rc=$?
+  expect_code 0 "$rc" "building the sandbox without host caches should succeed: $(cat "$CASE/words.err")"
+  assert_not_contains "$(cat "$CASE/words")" "--overlay" "the sandbox layered a host cache that does not exist"
+  [ ! -s "$CASE/words.err" ] || fail "missing host caches printed a warning: $(cat "$CASE/words.err")"
+  [ ! -e "$CACHE_WORK" ] || fail "missing host caches still created overlay work folders"
+  cat > "$CLONE/probe.sh" <<'PROBE'
+mkdir -p "$BUN_INSTALL_CACHE_DIR" && echo task > "$BUN_INSTALL_CACHE_DIR/pkg" && echo wrote
+PROBE
+  out=$(in_sandbox "$CLONE/probe.sh"); rc=$?
+  expect_code 0 "$rc" "the sandbox should launch without host caches: $out"
+  assert_contains "$out" "wrote" "the task's cache was not writable without host caches"
+  [ "$(cat "$CACHE/bun/pkg")" = task ] || fail "the write did not land in the task's cache"
+  remove_clone || fail "removing the task's clone and cache failed"
+  pass "agy sandbox: a missing host cache launches with a plain writable task cache"
+}
+
+test_cache_layers_fall_back_to_a_plain_task_cache() {
+  local rc words
+  layer_case fallback
+  add_host_caches
+  cat > "$CASE/fakebin/bwrap" <<'BWRAP'
+#!/bin/bash
+if [ "${FM_TEST_NO_OVERLAY:-0}" = 1 ]; then
+  for arg; do [ "$arg" = --overlay ] && exit 1; done
+fi
+exit 0
+BWRAP
+  chmod +x "$CASE/fakebin/bwrap"
+  FM_TEST_NO_OVERLAY=1 build_words "$CASE/fakebin/bwrap"; rc=$?
+  expect_code 0 "$rc" "a bwrap without overlays should still build the sandbox: $(cat "$CASE/words.err")"
+  words=$(cat "$CASE/words")
+  assert_not_contains "$words" "--overlay" "the sandbox layered a host cache with a bwrap that cannot mount an overlay"
+  assert_contains "$words" "'--bind' '$CACHE' '$CACHE'" "the sandbox lost its writable task cache"
+  assert_contains "$(cat "$CASE/words.err")" "cannot mount an overlay" "the fallback did not say why host caches are not used"
+  mkdir -p "$CASE/elsewhere"
+  ln -s "$CASE/elsewhere" "$CACHE/uv"
+  build_words "$CASE/fakebin/bwrap"; rc=$?
+  expect_code 0 "$rc" "a planted cache symlink should still build the sandbox: $(cat "$CASE/words.err")"
+  words=$(cat "$CASE/words")
+  assert_contains "$words" "'--overlay' '$CACHE/bun'" "the bun folder lost its layer next to a planted symlink"
+  assert_not_contains "$words" "'--overlay' '$CACHE/uv'" "the sandbox layered a host cache onto a planted symlink"
+  [ -z "$(ls -A "$CASE/elsewhere")" ] || fail "layering wrote through a planted symlink"
+  assert_contains "$(cat "$CASE/words.err")" "is not a real folder" "the skipped symlinked folder was not reported"
+  pass "agy sandbox: a bwrap without overlays or a symlinked tool folder falls back to a plain task cache"
+}
+
 test_collect_copies_the_named_head_records_it_and_removes_the_clone
 test_collect_fast_forwards_an_existing_branch
 test_collect_refuses_a_head_the_done_line_does_not_name
@@ -432,3 +613,6 @@ test_review_diff_and_promote_never_read_an_agy_clone
 test_signin_refuses_without_a_terminal
 test_signin_runs_agy_in_the_sandbox_and_leaves_the_token_owner_only
 test_signin_without_a_saved_token_fails_with_the_command
+test_cache_layers_host_caches_read_only_beneath_the_task_cache
+test_cache_without_host_caches_launches_with_a_plain_task_cache
+test_cache_layers_fall_back_to_a_plain_task_cache
